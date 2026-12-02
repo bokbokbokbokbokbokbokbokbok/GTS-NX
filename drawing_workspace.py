@@ -197,15 +197,11 @@ def render_drawing(analysis_type="construction_stage"):
         st.session_state.pop("section_water_result", None)
         if "water_draft" in st.session_state:
             st.session_state["water_draft"].pop("context", None)
-    left, right = st.columns([1.1, 1.25], gap="large")
-    with left:
-        upload = st.file_uploader("단면 DWG 업로드", type=["dwg"], key="section_dwg", on_change=_drawing_changed)
-    with right:
-        st.subheader("CAD 단면 미리보기")
+    upload = st.file_uploader("단면 DWG 업로드", type=["dwg"], key="section_dwg", on_change=_drawing_changed)
     if upload is None:
         if coupled:
-            left.caption("단면 DWG를 올리면 굴착 전 지하수위를 입력할 수 있습니다.")
-        right.caption("DWG를 올리면 도면에서 지층과 건물, 도로를 선택할 수 있습니다.")
+            st.caption("단면 DWG를 올리면 굴착 전 지하수위를 입력할 수 있습니다.")
+        st.caption("DWG를 올리면 설계지반정수 표를 입력하고 도면에서 지층과 건물, 도로를 선택할 수 있습니다.")
         return
     state = st.session_state
     if "section_drawing" not in state:
@@ -213,14 +209,17 @@ def render_drawing(analysis_type="construction_stage"):
         try:
             validate_dwg(data)
         except ValueError as exc:
-            left.error(str(exc))
+            st.error(str(exc))
             return
         state["section_drawing"] = {"name": Path(upload.name).name, "sha256": hashlib.sha256(data).hexdigest(), "data": data}
     drawing = state["section_drawing"]
     from soil_workspace import accept_soil_picks, prepare_soil_picker, render_material_editor
+    table_panel = st.container()
+    left, right = st.columns([1.1, 1.25], gap="large")
     with left:
-        draft = render_material_editor(drawing, coupled)
+        draft = render_material_editor(drawing, coupled, table_panel=table_panel)
         soil_panel = st.container()
+    right.subheader("CAD 단면 미리보기")
     if "section_geometry" in state and (not state.get("section_supports_road_lines")
                                         or (coupled and "water_xlines" not in state["section_geometry"])):
         state.pop("section_geometry")

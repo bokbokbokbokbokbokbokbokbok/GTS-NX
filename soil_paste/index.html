@@ -4,35 +4,48 @@
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>설계지반정수 표 붙여넣기</title>
+  <title>설계지반정수 편집표</title>
   <style>
     * { box-sizing:border-box; }
-    body { margin:0; color:#263940; font:14px/1.45 Inter,"Malgun Gothic",sans-serif; }
-    label { display:block; margin-bottom:6px; font-weight:600; }
-    textarea { display:block; width:100%; min-height:108px; padding:8px; border:1px solid #bdcbd0;
-      border-radius:6px; background:white; color:inherit; font:13px/1.45 "IBM Plex Mono","Malgun Gothic",monospace;
-      tab-size:6; resize:vertical; white-space:pre; overflow:auto; }
-    textarea:focus-visible,button:focus-visible { outline:2px solid #177668; outline-offset:1px; }
-    .actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; padding:7px 1px 2px; }
-    button { flex:none; padding:5px 13px; border:1px solid #8eaba9; border-radius:5px; background:white; color:#1e5751; font:inherit; cursor:pointer; }
-    button:disabled { opacity:.5; cursor:default; }
-    output { font-size:12px; color:#45616b; }
+    body { margin:0; color:#263940; background:#fff; font:14px/1.45 Inter,"Malgun Gothic",sans-serif; }
+    p { margin:0 0 8px; } #hint { color:#405863; font-size:13px; }
+    .scroll { overflow:auto; max-height:356px; border:1px solid #b8c8cd; border-radius:6px; }
+    table { border-spacing:0; min-width:100%; table-layout:fixed; }
+    th,td { padding:0; border:solid #d9e2e5; border-width:0 1px 1px 0; }
+    th { position:sticky; top:0; z-index:2; min-width:98px; background:#eaf0f1; color:#263c46; padding:6px 8px; text-align:left; white-space:nowrap; font-size:13px; }
+    th small { display:block; font-size:11px; font-weight:400; } th:first-child,td:first-child { position:sticky; left:0; z-index:1; min-width:162px; background:#f4f7f7; }
+    th:first-child { z-index:3; background:#dfe9ea; }
+    .group-start td { border-top:2px solid #afc3c8; } .group-start:first-child td { border-top:0; }
+    td input { width:100%; min-width:0; padding:6px 8px; border:0; border-radius:0; background:transparent; color:inherit; font:inherit; font-variant-numeric:tabular-nums; }
+    td:not(:first-child) input { text-align:right; } td:first-child input { font-weight:550; }
+    td input:focus { outline:2px solid #167465; outline-offset:-2px; background:#eff9f7; }
+    td input[aria-invalid="true"] { box-shadow:inset 0 0 0 2px #b24634; }
+    .actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:8px 0 4px; }
+    button,select,#column-name { border:1px solid #a8bbbf; border-radius:5px; background:white; color:#244954; font:inherit; padding:5px 9px; }
+    #column-name { width:112px; } button { cursor:pointer; } #preview { background:#14685f; color:white; border-color:#14685f; margin-left:auto; }
+    button:disabled { opacity:.5; cursor:default; } button:focus-visible,select:focus-visible,#column-name:focus-visible { outline:2px solid #177668; outline-offset:1px; }
+    output { display:block; min-height:18px; font-size:12px; color:#45616b; }
     output[data-error="true"] { color:#923f31; }
   </style>
 </head>
 <body>
-  <label for="paste-table">한글·Excel 표 붙여넣기</label>
-  <textarea id="paste-table" maxlength="1048576" spellcheck="false" aria-describedby="paste-status" placeholder="표의 셀을 복사한 뒤 여기에 붙여넣으세요 (Ctrl+V)."></textarea>
+  <p id="hint">셀을 클릭해 입력하거나 한글·Excel에서 복사한 범위를 붙여넣으세요. 수치 6열만 복사했다면 첫 단위중량 셀에 붙여넣으세요.</p>
+  <div class="scroll"><table id="soil-grid" aria-label="설계지반정수 편집표" aria-describedby="hint"><thead></thead><tbody></tbody></table></div>
   <div class="actions">
+    <button type="button" id="add-row">행 추가</button>
+    <input id="column-name" maxlength="64" aria-label="새 열 이름" placeholder="새 열 이름">
+    <button type="button" id="add-column">열 추가</button>
+    <label for="k-unit">투수계수 단위</label><select id="k-unit"><option>cm/s</option><option>m/s</option></select>
     <button type="button" id="preview" disabled>표 미리보기</button>
-    <output id="paste-status" role="status" aria-live="polite"></output>
   </div>
+  <output id="paste-status" role="status" aria-live="polite"></output>
   <script>
     "use strict";
-    const input=document.getElementById("paste-table"),preview=document.getElementById("preview"),output=document.getElementById("paste-status");
+    const element=id=>document.getElementById(id);
+    const table=element("soil-grid"),preview=element("preview"),output=element("paste-status"),unitSelect=element("k-unit");
     const parentOrigin=document.referrer ? new URL(document.referrer).origin : "*";
     const maxText=1048576,maxHtml=2097152,maxRows=512,maxColumns=128,maxCells=24000;
-    let drawing=null,disabled=false,structured=null,frameHeight=0;
+    let drawing=null,disabled=false,frameHeight=0;
     function send(type,fields) {
       window.parent.postMessage({isStreamlitMessage:true,type,...fields},parentOrigin==="null" ? "*" : parentOrigin);
     }
@@ -42,7 +55,7 @@
     }
     function note(text,error=false) {
       output.value=text;output.dataset.error=String(error);
-      preview.disabled=disabled || !drawing || !input.value.trim();
+      preview.disabled=disabled || blockPreview || !drawing || !state.rows.some(used);
     }
     function withinSize(value,max) {
       return value.length<=max && new TextEncoder().encode(value).byteLength<=max;
@@ -99,45 +112,257 @@
       if(result.length*width>maxCells)throw Error("표가 너무 큽니다. 필요한 셀만 붙여넣으세요.");
       return result.map(row=>Array.from({length:width},(_,i)=>row[i]??""));
     }
-    function tsv(rows) {
-      return rows.map(row=>row.map(v=>/["\n\r\t]/.test(v) ? '"'+v.replaceAll('"','""')+'"' : v).join("\t")).join("\n");
+    const labels=["구분","단위중량","점착력","내부마찰각","변형계수","포아송비","투수계수"];
+    const units=["","kN/m³","kPa","°","MPa","",""];
+    const templateNames=["매립층","퇴적층 점성토 < 4","퇴적층 점성토 ≥ 4","퇴적층 사질토","퇴적층 자갈",
+      "풍화토 < 30","풍화토 ≥ 30","풍화암","암질 연암","암질 보통암","암질 경암",
+      "암반등급 I","암반등급 II-1","암반등급 II-2","암반등급 III-1","암반등급 III-2",
+      "암반등급 IV-1","암반등급 IV-2","암반등급 V-1","암반등급 V-2","단층파쇄대"];
+    const baseHeaders=unit=>labels.map((s,i)=>{const u=i===6?unit:units[i];return u?s+" ("+u+")":s;});
+    const maxGridRows=249,maxGridCols=23,makeRow=(name,n)=>[name,...Array(n-1).fill("")];
+    const initial=()=>({headers:baseHeaders("cm/s"),rows:templateNames.map(s=>makeRow(s,7)),baseline_names:[...templateNames],permeability_unit:"cm/s"});
+    let state=initial(),timer=null,dirty=false,hasPreview=false,lastServer=null,blockPreview=false;
+    const sent=new Set();
+    const uid=()=>crypto.randomUUID ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
+    const flat=v=>String(v).normalize("NFKC").replace(/\s+/g,"").toLowerCase();
+    function used(row,i) {return row.slice(1).some(c=>c.trim()) || Boolean(row[0].trim() && row[0]!==state.baseline_names[i]);}
+    function render(){
+      const heading=document.createElement("tr");
+      state.headers.forEach((h,c)=>{
+        const th=document.createElement("th");th.scope="col";th.textContent=c<7?labels[c]:h;
+        if(c<7&&(units[c]||c===6)){const u=document.createElement("small");u.textContent=c===6?state.permeability_unit:units[c];th.append(u);}
+        heading.append(th);
+      });
+      table.tHead.replaceChildren(heading);
+      const body=document.createDocumentFragment();let previous;
+      state.rows.forEach((row,r)=>{
+        const tr=document.createElement("tr"),group=row[0].trim().split(/\s+/)[0];
+        if(group!==previous)tr.className="group-start";previous=group;
+        row.forEach((v,c)=>{
+          const cell=document.createElement("td"),inp=document.createElement("input");
+          inp.type="text";inp.spellcheck=false;inp.autocomplete="off";inp.maxLength=256;inp.disabled=disabled;
+          inp.setAttribute("aria-label",(r+1)+"행 "+(labels[c]||state.headers[c]));inp.dataset.row=r;inp.dataset.col=c;inp.value=v;
+          if(r===0 && c===0)inp.id="paste-table";
+          cell.append(inp);tr.append(cell);
+        });
+        body.append(tr);
+      });
+      table.tBodies[0].replaceChildren(body);unitSelect.value=state.permeability_unit;
+      for(const id of ["add-row","add-column","column-name","k-unit"])element(id).disabled=disabled;
+      preview.disabled=disabled||blockPreview||!drawing||!state.rows.some(used);
     }
-    input.addEventListener("input",()=>{structured=null;note("");});
-    input.addEventListener("paste",e=>{
-      const clip=e.clipboardData;
-      if(!clip || disabled)return;
-      e.preventDefault();
-      try {
-        const html=clip.getData("text/html"),plain=clip.getData("text/plain"),rows=html ? decodeTable(html) : null;
-        const hasText=rows?.some(row=>row.some(v=>v!==""));
-        const hasImage=Array.from(clip.items||[]).some(v=>v.type.startsWith("image/")) ||
-                       (!hasText && /<(?:img|v:imagedata)\b/i.test(html));
-        if(!hasText && !plain.trim() && hasImage){note("그림만 복사되었습니다. 한글·Excel 표의 셀을 복사하세요.",true);return;}
-        const data=hasText ? tsv(rows) : plain;
-        if(!data.trim()){note("복사한 셀의 내용이 없습니다.",true);return;}
-        if(!withinSize(data,maxText))throw Error("표가 너무 큽니다. 필요한 셀만 붙여넣으세요.");
-        const start=input.selectionStart,end=input.selectionEnd,all=start===0 && end===input.value.length;
-        if(!withinSize(input.value.slice(0,start)+data+input.value.slice(end),maxText))throw Error("입력 용량을 초과했습니다.");
-        input.setRangeText(data,start,end,"end");structured=hasText&&all ? rows : null;
-        note(structured ? rows.length+"행 · "+rows[0].length+"열" : "");
-      }catch(error){note(error.message,true);}
+    function inputAt(r,c){return table.querySelector('input[data-row="'+r+'"][data-col="'+c+'"]');}
+    function focusCell(r,c){const el=inputAt(r,c);if(el){el.focus();el.select();}return el;}
+    function compact(){
+      const rows=state.rows.filter(used);
+      return {rows:[state.headers.slice(0,7),...rows.map(r=>r.slice(0,7))],
+        extras:state.headers.slice(7).map((name,i)=>({name,values:rows.map(r=>r[i+7])}))};
+    }
+    function transmit(action){
+      clearTimeout(timer);timer=null;if(!drawing||disabled)return;
+      const nonce=uid();sent.add(nonce);if(sent.size>96)sent.delete(sent.values().next().value);
+      const value={drawing_id:drawing,nonce,action,...compact(),grid_draft:{...state,nonce}};
+      send("streamlit:setComponentValue",{dataType:"json",value});dirty=false;hasPreview=action==="preview";
+    }
+    function changed(message=""){
+      if(!drawing||disabled)return;
+      document.querySelectorAll('[aria-invalid="true"]').forEach(el=>el.removeAttribute("aria-invalid"));
+      blockPreview=false;dirty=true;note(message||"수정한 표를 미리보기로 확인하세요.");
+      clearTimeout(timer);if(hasPreview)transmit("draft");else timer=setTimeout(()=>transmit("draft"),400);
+    }
+    function invalidPaste(message){blockPreview=true;note(message,true);if(hasPreview)transmit("draft");}
+    function submit(){
+      if(disabled||!drawing||!state.rows.some(used)||blockPreview)return;
+      for(let r=0;r<state.rows.length;r++)if(used(state.rows[r],r)){
+        const c=state.rows[r].slice(0,7).findIndex(v=>!v.trim());
+        if(c>=0){const el=focusCell(r,c);el.setAttribute("aria-invalid","true");note((r+1)+"행 "+labels[c]+" 값을 입력하세요.",true);if(dirty||hasPreview)transmit("draft");return;}
+      }
+      transmit("preview");note("표를 미리보기로 보냈습니다.");
+    }
+    table.addEventListener("input",e=>{const t=e.target;if(t.dataset.row===undefined)return;state.rows[+t.dataset.row][+t.dataset.col]=t.value;changed();});
+    table.addEventListener("focusout",e=>{if(dirty&&!table.contains(e.relatedTarget))transmit("draft");});
+    table.addEventListener("keydown",e=>{
+      const t=e.target;if(e.isComposing||t.dataset.row===undefined)return;
+      if((e.ctrlKey||e.metaKey)&&e.key==="Enter"){e.preventDefault();submit();return;}
+      if(e.ctrlKey||e.altKey||e.metaKey)return;
+      let r=+t.dataset.row,c=+t.dataset.col,delta=e.shiftKey?-1:1;
+      const selected=t.selectionStart===0&&t.selectionEnd===t.value.length;
+      if(e.key==="Enter")r+=delta;
+      else if(e.key==="ArrowDown"||e.key==="ArrowUp")r+=e.key==="ArrowDown"?1:-1;
+      else if(e.key==="ArrowLeft"&&!e.shiftKey&&(selected||t.selectionStart===0))c--;
+      else if(e.key==="ArrowRight"&&!e.shiftKey&&(selected||t.selectionEnd===t.value.length))c++;
+      else if(e.key==="Tab"){c+=delta;if(c<0){r--;c=state.headers.length-1;}if(c>=state.headers.length){r++;c=0;}}
+      else return;
+      if(r>=0&&c>=0&&r<state.rows.length&&c<state.headers.length){e.preventDefault();focusCell(r,c);}
     });
-    function submit() {
-      if(disabled || !drawing || !input.value.trim())return;
-      if(!withinSize(input.value,maxText)){note("표가 너무 큽니다. 필요한 셀만 입력하세요.",true);return;}
-      const nonce=crypto.randomUUID ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
-      const value={nonce,drawing_id:drawing,...(structured ? {rows:structured} : {text:input.value})};
-      send("streamlit:setComponentValue",{dataType:"json",value});note("표를 미리보기로 보냈습니다.");
+    function parseTSV(text){
+      if(!withinSize(text,maxText))throw Error("표가 너무 큽니다. 필요한 범위만 복사하세요.");
+      text=text.replace(/^\uFEFF/,"").replace(/\r\n?/g,"\n");
+      const rows=[],row=[];let v="",quoted=false,closed=false,slots=0;
+      function add(){if(v.length>256)throw Error("셀당 256자까지 입력할 수 있습니다.");row.push(v);v="";closed=false;if(++slots>maxCells||row.length>maxColumns)throw Error("복사 범위가 너무 큽니다.");}
+      function line(){add();rows.push(row.splice(0));if(rows.length>maxRows)throw Error("복사한 행이 너무 많습니다.");}
+      for(let i=0;i<text.length;i++){
+        const ch=text[i];
+        if(quoted){if(ch==='"'){if(text[i+1]==='"'){v+='"';i++;}else{quoted=false;closed=true;}}else v+=ch;}
+        else if(ch==="\t")add();else if(ch==="\n")line();
+        else if(ch==='"'&&!v&&!closed)quoted=true;
+        else if(closed)throw Error("따옴표로 묶인 셀 뒤의 내용을 확인하세요.");
+        else v+=ch;
+      }
+      if(quoted)throw Error("따옴표로 묶인 셀의 끝을 확인하세요.");
+      if(row.length||v||closed||!text.endsWith("\n"))line();return rows;
     }
-    preview.addEventListener("click",submit);
-    input.addEventListener("keydown",e=>{if(e.key==="Enter"&&(e.ctrlKey||e.metaKey)){e.preventDefault();submit();}});
+    const propertyAliases=[/^(?:습윤단위중량|단위체적중량|단위중량|γ[ₜt]?)/,/^(?:점착력|점착강도|c(?![a-z]))/,
+      /^(?:내부마찰각|마찰각|[φϕ])/,/^(?:변형계수|탄성계수|e(?![a-z]))/,/^(?:포아송비|포아손비|포아슨비|포와송비|프와송비|[νμ])/,/^(?:투수계수|k(?![a-z]))/];
+    const categoryHeading=/^(?:구분|분류|지층명?|지반명?|대분류|중분류|소분류|종류|세분류|세부구분|암종|암반등급|지반분류|토질명|토층명|n값|등급)$/;
+    const wrapperHeading=/^(?:강도정수|변형정수|수리정수|역학정수|역학적특성|수리적특성|물성값|지반물성|설계정수|지반정수|설계지반정수)$/;
+    const unitPatterns=[/^(?:kn\/m\^?3)$/, /^(?:kpa|kn\/m\^?2)$/, /^(?:°|도|deg)$/, /^(?:mpa|mn\/m\^?2|n\/mm\^?2)$/, /^(?:-|무차원)$/, /^(?:cm|m)\/(?:s|sec)$/];
+    const symbols=["γ","c","φ","e","ν","k"];
+    function prop(v){const s=flat(v).replace(/^[([]|[)\]]$/g,"");if(unitPatterns.some(p=>p.test(s)))return -1;return propertyAliases.findIndex(p=>p.test(s));}
+    function unitRemainder(cell,id){
+      let rest=flat(cell).replace(propertyAliases[id],"");
+      if(rest.startsWith(symbols[id]))rest=rest.slice(symbols[id].length);
+      return rest.replace(/^[[(]+|[\])]$/g,"");
+    }
+    function plainName(v){const parts=v.trim().split(/\s+/);return parts.every(p=>/^[가-힣]$/.test(p))?parts.join(""):parts.join(" ");}
+    const numeric=v=>/^\s*[+−-]?(?:\d|\.\d)/.test(v);
+    function readHeader(rows){
+      let end=0;while(end<rows.length&&!rows[end].some(numeric))end++;
+      const raw=rows.slice(0,end);if(!raw.some(r=>r.some(v=>prop(v)>=0)))return null;
+      const header=raw.filter(r=>new Set(r.filter(v=>v.trim()).map(flat)).size>1 || !r.some(v=>/설계지반정수|지반물성치/.test(flat(v))));
+      const mask=[],names=[],custom=[],fields=new Set();let kUnit;
+      for(let j=0;j<Math.max(...header.map(r=>r.length));j++){
+        const cells=[...new Set(header.map(r=>r[j]?.trim()||"").filter(Boolean))];
+        const extra=cells.find(v=>state.headers.slice(7).some(h=>flat(h)===flat(v))||
+          (prop(v)>=0 && /보강|비교|원지반|참고|보정|시험|기존|설계|대표|저감|최대|최소/.test(unitRemainder(v,prop(v)))));
+        if(extra){custom.push([j,extra]);continue;}
+        const ids=[...new Set(cells.map(prop).filter(n=>n>=0))];
+        if(ids.length>1)throw Error((j+1)+"열의 머리글이 서로 다릅니다.");
+        if(ids.length){
+          const id=ids[0];if(fields.has(id))throw Error(labels[id+1]+" 열이 중복되었습니다.");fields.add(id);mask[j]=id+1;
+          for(const cell of cells){
+            let rest=flat(cell);if(wrapperHeading.test(rest))continue;
+            if(prop(cell)===id)rest=unitRemainder(cell,id);
+            rest=rest.replace(/^[[(]+|[\])]$/g,"");
+            if(rest&&!unitPatterns[id].test(rest))throw Error(labels[id+1]+" 단위 ‘"+cell+"’를 확인하세요.");
+            if(rest&&id===5){const u=rest.startsWith("cm")?"cm/s":"m/s";if(kUnit&&kUnit!==u)throw Error("투수계수 단위가 서로 다릅니다.");kUnit=u;}
+          }
+        }else if(cells.some(v=>categoryHeading.test(flat(v))))names.push(j);
+        else{const name=cells.filter(v=>!wrapperHeading.test(flat(v))).at(-1);if(name)custom.push([j,name]);}
+      }
+      if(fields.size!==6)throw Error("전체 표를 붙일 때는 단위중량·점착력·내부마찰각·변형계수·포아송비·투수계수 머리글이 필요합니다.");
+      return {end,mask,names,custom,kUnit};
+    }
+    function converted(value,from,to){
+      if(!value.trim()||from===to)return value;
+      const superMap=Object.fromEntries([...("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻")].map((v,i)=>[v,"0123456789+-"[i]]));
+      let v=value.replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+/gu,s=>"^"+[...s].map(c=>superMap[c]).join("")).normalize("NFKC").replace(/\s+/g,"").replace(/−/g,"-");
+      v=v.replace(/([×xX*·])10\^?([+-]?\d+)$/,"e$2").replace(/^10\^([+-]?\d+)$/,"1e$1");
+      if(!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(v))throw Error("단위 변환 전 투수계수 ‘"+value+"’의 숫자를 확인하세요.");
+      const number=Number(v)*(from==="cm/s"?.01:100);
+      if(!Number.isFinite(number)||(number===0&&Number(v)!==0))throw Error("단위 환산 범위를 벗어난 투수계수입니다.");
+      return String(Number(number.toPrecision(15)));
+    }
+    function changeUnit(next,value){
+      if(next.permeability_unit!==value){next.rows.forEach(row=>{row[6]=converted(row[6],next.permeability_unit,value);});next.permeability_unit=value;next.headers[6]=baseHeaders(value)[6];}
+    }
+    function ensureExtra(next,name){
+      name=name.trim();const key=flat(name);
+      const id=prop(name),rest=id<0?null:unitRemainder(name,id);
+      if(!key||name.length>64||/[\r\n\t]/.test(name)||categoryHeading.test(key)||
+        (id>=0&&(!rest||unitPatterns[id].test(rest))))throw Error("기본 열과 구분되는 새 열 이름을 입력하세요.");
+      const existing=next.headers.findIndex((h,i)=>i>=7&&flat(h)===key);if(existing>=0)return existing;
+      if(next.headers.length>=maxGridCols)throw Error("사용자 열은 최대 16개입니다.");
+      next.headers.push(name);next.rows.forEach(r=>r.push(""));return next.headers.length-1;
+    }
+    function extendRows(next,n){
+      if(n>maxGridRows)throw Error("표에는 최대 249개의 지반을 입력할 수 있습니다.");
+      while(next.rows.length<n){next.rows.push(makeRow("",next.headers.length));next.baseline_names.push("");}
+    }
+    function headerlessHierarchy(rows,width,c){
+      const count=width-6;if(c!==0||count<2||count>3)return null;
+      // An ordinary name + six numbers + a custom field starts its numerical data in column 2.
+      // A merged classification has text or a boundary symbol there, followed by six numeric fields.
+      if(!rows.some(row=>row.slice(1,count).some(s=>s.trim()&&!numeric(s))))return null;
+      if(!rows.every(row=>row.length===width&&row.slice(count).some(numeric)&&row.slice(count).every(v=>!v.trim()||numeric(v))))return null;
+      const mask=[];for(let i=1;i<=6;i++)mask[count+i-1]=i;
+      return {end:0,mask,names:Array.from({length:count},(_,i)=>i),custom:[]};
+    }
+    function pasteInto(rows,r,c){
+      while(rows.length&&rows.at(-1).every(v=>!v.trim()))rows.pop();
+      if(!rows.length)throw Error("복사한 셀의 내용이 없습니다.");
+      if(rows.some(row=>row.some(v=>typeof v!=="string"||v.length>256)))throw Error("셀당 256자까지 입력할 수 있습니다.");
+      const next=structuredClone(state),width=Math.max(...rows.map(row=>row.length));
+      const header=readHeader(rows)||headerlessHierarchy(rows,width,c);
+      if(header){
+        const {mask,names,custom,end,kUnit}=header,extraIds=custom.map(([j,name])=>[j,ensureExtra(next,name)]);
+        const data=rows.slice(end).filter(row=>row.some(v=>v.trim()));if(!data.length)throw Error("머리글 아래의 지반정수도 복사하세요.");
+        extendRows(next,r+data.length);
+        if(kUnit&&kUnit!==next.permeability_unit){for(let i=0;i<data.length;i++)next.rows[r+i][6]="";changeUnit(next,kUnit);}
+        const previous=names.map(()=>"");data.forEach((source,i)=>{
+          const target=next.rows[r+i];
+          names.forEach((j,n)=>{const v=plainName(source[j]||"");if(v&&previous[n]!==v){previous.fill("",n);previous[n]=v;}});
+          if(names.length)target[0]=previous.filter((s,i)=>s&&s!==previous[i-1]).join(" ");
+          mask.forEach((dest,j)=>target[dest]=source[j]||"");
+          extraIds.forEach(([j,k])=>target[k]=source[j]||"");
+        });
+      }else{
+        if(width===6&&c===0&&rows[0].some(numeric))c=1;
+        if(width>=7&&c>0&&!numeric(rows[0][0])&&rows[0].slice(1,7).some(numeric))c=0;
+        if(c+width>next.headers.length)throw Error("붙일 범위의 열이 부족합니다. 새 열 이름을 입력하고 ‘열 추가’를 누르세요.");
+        extendRows(next,r+rows.length);
+        rows.forEach((row,i)=>row.forEach((v,j)=>next.rows[r+i][c+j]=v));
+      }
+      state=next;render();focusCell(r,c);changed("붙여넣은 셀을 확인하고 ‘표 미리보기’를 누르세요.");
+    }
+    table.addEventListener("paste",e=>{
+      if(!e.clipboardData||disabled||!drawing||e.target.dataset.row===undefined)return;e.preventDefault();
+      try{
+        const clip=e.clipboardData,html=clip.getData("text/html"),plain=clip.getData("text/plain");
+        let rows=html?decodeTable(html):null;
+        if(!rows?.some(r=>r.some(v=>v.trim()))){
+          if(!plain.trim()&&(Array.from(clip.items||[]).some(i=>i.type.startsWith("image/"))||/<(?:img|v:imagedata)\b/i.test(html)))throw Error("그림만 복사되었습니다. 한글·Excel 표의 셀을 복사하세요.");
+          rows=parseTSV(plain);
+        }
+        pasteInto(rows,+e.target.dataset.row,+e.target.dataset.col);
+      }catch(error){invalidPaste(error.message);}
+    });
+    element("add-row").onclick=()=>{try{extendRows(state,state.rows.length+1);render();focusCell(state.rows.length-1,0);changed();}catch(e){note(e.message,true);}};
+    element("add-column").onclick=()=>{
+      const name=element("column-name");try{const existing=state.headers.length,index=ensureExtra(state,name.value);if(index<existing)throw Error("같은 이름의 열이 있습니다.");
+        name.value="";render();focusCell(0,index);changed();}catch(e){note(e.message,true);name.focus();}
+    };
+    element("column-name").onkeydown=e=>{if(e.key==="Enter"&&!e.isComposing)element("add-column").click();};
+    unitSelect.onchange=()=>{try{const next=structuredClone(state);changeUnit(next,unitSelect.value);state=next;render();changed();}
+      catch(e){unitSelect.value=state.permeability_unit;note(e.message,true);}};
+    preview.onclick=submit;
+    function restore(draft){
+      if(!draft||!Array.isArray(draft.rows))return initial();
+      const unit=draft.permeability_unit==="m/s"?"m/s":"cm/s";
+      if(Array.isArray(draft.headers)&&draft.headers.length>=7&&draft.headers.length<=maxGridCols&&draft.rows.length>0&&draft.rows.length<=maxGridRows){
+        const n=draft.headers.length;if(draft.rows.every(r=>Array.isArray(r)&&r.length===n&&r.every(c=>typeof c==="string"&&c.length<=256))){
+          return {headers:[...baseHeaders(unit),...draft.headers.slice(7).map(String)],rows:draft.rows.map(r=>[...r]),permeability_unit:unit,
+            baseline_names:draft.rows.map((_,i)=>String(draft.baseline_names?.[i]??""))};
+        }
+      }
+      const next=initial(),rows=draft.rows.slice(1);if(!rows.length)return next;
+      const k=flat(draft.rows[0]?.[6]||"");changeUnit(next,k.includes("cm/")?"cm/s":k.includes("m/")?"m/s":unit);
+      const extras=(draft.extras||[]).map(col=>[ensureExtra(next,col.name),col.values]);const taken=new Set();
+      rows.forEach((row,i)=>{let j=next.rows.findIndex((r,ix)=>!taken.has(ix)&&flat(r[0])===flat(row[0]));
+        if(j<0){j=next.rows.length;extendRows(next,j+1);}taken.add(j);
+        for(let c=0;c<7;c++)next.rows[j][c]=String(row[c]??"");for(const [index,values] of extras)next.rows[j][index]=String(values?.[i]??"");
+      });return next;
+    }
     window.addEventListener("message",e=>{
-      if(e.source!==window.parent || e.data?.type!=="streamlit:render" ||
-         (parentOrigin!=="*" && parentOrigin!=="null" && e.origin!==parentOrigin))return;
-      const id=e.data.args?.drawing_id;
-      disabled=Boolean(e.data.disabled);input.disabled=disabled;
-      if(id!==drawing){drawing=id;input.value="";structured=null;note("");}
-      preview.disabled=disabled || !drawing || !input.value.trim();height();
+      if(e.source!==window.parent||e.data?.type!=="streamlit:render"||(parentOrigin!=="*"&&parentOrigin!=="null"&&e.origin!==parentOrigin))return;
+      const args=e.data.args||{},id=args.drawing_id,draft=args.grid_draft,nonce=draft?.nonce??null;
+      const switchDrawing=id!==drawing,serverUpdate=nonce&&nonce!==lastServer&&!sent.has(nonce);
+      const wasDisabled=disabled;disabled=!!e.data.disabled;
+      if(switchDrawing||(serverUpdate&&!dirty)){
+        clearTimeout(timer);timer=null;if(switchDrawing)sent.clear();drawing=id;lastServer=nonce;hasPreview=false;dirty=false;blockPreview=false;
+        try{state=restore(draft);render();note("");}catch(error){state=initial();render();note("저장된 표를 확인하세요. "+error.message,true);}
+      }else if(wasDisabled!==disabled)render();
+      height();
     });
     new ResizeObserver(height).observe(document.body);
     send("streamlit:componentReady",{apiVersion:1});height();
