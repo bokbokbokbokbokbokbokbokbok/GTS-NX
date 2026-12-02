@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CAD 건물 선택</title>
+  <style>
+    :root { color-scheme: light; font-family: Inter, "Malgun Gothic", sans-serif; font-size: 13px; color:#24363e; }
+    * { box-sizing:border-box; }
+    body { margin:0; }
+    .frame { border:1px solid #c9d6da; border-radius:8px; overflow:hidden; background:#f7fafb; }
+    .tools, .foot, .choice { display:flex; gap:7px; align-items:center; }
+    .tools { justify-content:space-between; flex-wrap:wrap; background:white; border-bottom:1px solid #dde5e7; min-height:39px; padding:5px 8px; }
+    .buttons { display:flex; gap:3px; flex-shrink:0; }
+    button, select { color:inherit; border:1px solid #c7d4d9; border-radius:5px; background:#fff; font:inherit; height:28px; }
+    button { cursor:pointer; padding:0 8px; }
+    .buttons button { min-width:29px; }
+    button[aria-pressed="true"] { background:#176e64; color:#fff; border-color:#176e64; }
+    #pick-status { display:block; padding:6px 8px; color:#35565e; background:#f0f6f5; font-size:12px; line-height:1.45; }
+    button:hover, button:focus-visible, select:focus-visible { border-color:#167269; color:#096258; outline:1px solid #167269; }
+    button:disabled { opacity:.45; cursor:default; }
+    #cad-surface { width:100%; height:320px; display:block; touch-action:none; cursor:grab; outline-offset:-3px; }
+    #cad-surface:focus-visible { outline:2px solid #138076; }
+    .foot { justify-content:space-between; flex-wrap:wrap; padding:4px 8px; min-height:27px; border-top:1px solid #dde5e7; background:#fff; }
+    output { font-size:12px; font-variant-numeric:tabular-nums; color:#475d67; }
+    details { border-top:1px solid #dde5e7; background:white; padding:5px 8px; }
+    summary { width:max-content; cursor:pointer; font-size:12px; color:#3a5b66; }
+    .choice { margin-top:7px; }
+    select { min-width:0; width:100%; }
+    .choice button { white-space:nowrap; }
+    .sr { position:absolute; width:1px; height:1px; padding:0; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+    @media(max-width:390px) { #cad-surface { height:275px; } }
+  </style>
+</head>
+<body>
+  <main class="frame" aria-label="단면도에서 건물 선택">
+    <div class="tools">
+      <div class="buttons">
+        <button id="span-mode" type="button" aria-pressed="false" title="건물 양 끝을 직접 지정">양 끝 찍기</button>
+        <button id="cancel-span" type="button" hidden>취소</button>
+      </div>
+      <div class="buttons">
+        <button id="zoom-out" type="button" aria-label="축소" title="축소">−</button>
+        <button id="zoom-in" type="button" aria-label="확대" title="확대">+</button>
+        <button id="fit" type="button" aria-label="도면 전체 보기">전체</button>
+      </div>
+    </div>
+    <output id="pick-status" role="status" aria-live="polite">건물 안을 클릭하세요. 선이 끊긴 건물은 양 끝을 찍으세요.</output>
+    <canvas tabindex="0" id="cad-surface" aria-label="CAD 단면도. 건물 안을 클릭하거나 양 끝을 찍어 건물을 지정하세요. 끌면 이동하고 휠로 확대합니다."></canvas>
+    <div class="foot"><output id="coordinates">CAD 좌표</output><output id="hover-name"></output></div>
+    <details id="keyboard">
+      <summary>도형 목록에서 선택</summary>
+      <div class="choice"><select id="candidate" aria-label="선택 가능한 CAD 도형"></select><button id="choose" type="button">건물 선택</button></div>
+    </details>
+    <span id="announcement" class="sr" aria-live="polite"></span>
+  </main>
+  <script src="viewer.js"></script>
+</body>
+</html>
