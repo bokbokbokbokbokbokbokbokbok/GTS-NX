@@ -33,6 +33,7 @@ def _add_material(draft):
 def _remove_material(draft, ident):
     draft["materials"] = [m for m in draft["materials"] if m["id"] != ident]
     draft["assignments"] = {rid: mid for rid, mid in draft["assignments"].items() if mid != ident}
+    draft.get("table_metadata", {}).get("values_by_material_id", {}).pop(ident, None)
     if "reinforced_regions" in draft:
         draft["reinforced_regions"] = {rid: spec for rid, spec in draft["reinforced_regions"].items()
                                         if rid in draft["assignments"]}
@@ -52,14 +53,19 @@ def _select_material(draft, key):
     draft["selected"] = st.session_state[key]
 
 
-def render_material_editor(drawing, coupled):
+def _edit_soil_field(row, field, widget_key):
+    row[field] = st.session_state[widget_key]
+
+
+def render_material_editor(drawing, coupled, table_panel=None):
     state = st.session_state
     draft = state.setdefault("soil_draft", {"materials": [_new_material(1)], "next_number": 2,
                                             "assignments": {}, "isotropic": {}})
     prefix = "soil_" + drawing["sha256"]
-    st.subheader("설계지반정수")
     from soil_table_import import render_table_import
-    render_table_import(draft, drawing["sha256"])
+    with table_panel if table_panel is not None else st.container():
+        st.subheader("설계지반정수")
+        render_table_import(draft, drawing["sha256"])
     rows = draft["materials"]
     names = {m["id"]: m["name"] or "새 지반 " + m["id"].split("-")[1] for m in rows}
     if draft["assignments"]:
@@ -89,7 +95,8 @@ def render_material_editor(drawing, coupled):
     for group in (list(FIELDS)[:3], list(FIELDS)[3:6]):
         for column, field in zip(st.columns(3), group):
             row[field] = column.number_input(FIELDS[field], value=row[field], key=record_key + field,
-                                             format="%.9g", placeholder="값 입력", help=hints.get(field))
+                                             format="%.9g", placeholder="값 입력", help=hints.get(field),
+                                             on_change=_edit_soil_field, args=(row, field, record_key + field))
     if coupled:
         same = st.checkbox("수평·수직 투수계수 동일 (ky = kx)", value=draft["isotropic"].get(ident, True),
                            key=record_key + "_isotropic")
@@ -97,7 +104,8 @@ def render_material_editor(drawing, coupled):
         left, right = st.columns(2)
         field = "kx_m_s"
         row[field] = left.number_input(FIELDS[field], value=row[field], key=record_key + field,
-                                       format="%.8g", placeholder="예: 1e-7")
+                                       format="%.8g", placeholder="예: 1e-7", on_change=_edit_soil_field,
+                                       args=(row, field, record_key + field))
         if not same:
             field = "ky_m_s"
             row[field] = right.number_input(FIELDS[field], value=row[field], key=record_key + field,
@@ -153,6 +161,10 @@ def prepare_soil_picker(draft, drawing, inspection, unit, scale, coupled, digest
         draft.update(context=context, scope=uuid4().hex, seen=[])
     settings, problems = soil_plan(drawing["sha256"], unit, scale, rows, assigned, regions, coupled)
     if settings is not None:
+        from soil_grid import assigned_metadata
+        extra = assigned_metadata(draft, {m["id"] for m in settings["materials"]})
+        if extra:
+            settings["table_metadata"] = extra
         attach_reinforcements(settings, reinforced, draft.get("region_stages"))
         state["section_soils"] = {"active": True, "valid": True, "payload": settings, "sha256": digest(settings)}
         st.download_button("지반정수·지층 배정 저장 (.json)", json.dumps(settings, ensure_ascii=False, indent=2),

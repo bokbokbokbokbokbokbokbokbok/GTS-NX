@@ -142,6 +142,33 @@ def parse_soil_table(rows, *, permeability_unit="cm/s"):
     permeability value applies in both directions. Saturated weight has no
     column in this format and must be supplied independently if needed.
     """
+    return _parse_with_source_rows(rows, permeability_unit)[0]
+
+
+def parse_soil_tsv(rows, *, permeability_unit="cm/s"):
+    """Split only explicitly titled columns after the six standard properties."""
+    for row in rows:
+        found = []
+        for col, cell in enumerate(row):
+            field = _header_cell(cell)
+            if field:
+                found.append((col, field[0]))
+            if len(found) == 6:
+                break
+        if len(found) != 6 or len({field for _, field in found}) != 6:
+            continue
+        start = found[-1][0] + 1
+        if not any(row[start:]):
+            break
+        if any(any(r[len(row):]) for r in rows):
+            raise ValueError("추가 열에 열 이름을 입력하세요.")
+        materials, source = _parse_with_source_rows([r[:start] for r in rows], permeability_unit)
+        return materials, [{"name": name, "values": [rows[i][j] if j < len(rows[i]) else "" for i in source]}
+                           for j, name in enumerate(row[start:], start=start)]
+    return parse_soil_table(rows, permeability_unit=permeability_unit), []
+
+
+def _parse_with_source_rows(rows, permeability_unit):
     default_unit = _flat(permeability_unit).replace("/sec", "/s") if isinstance(permeability_unit, str) else ""
     if default_unit not in ("m/s", "cm/s"):
         raise ValueError("투수계수 단위는 cm/s 또는 m/s로 선택하세요.")
@@ -156,7 +183,7 @@ def parse_soil_table(rows, *, permeability_unit="cm/s"):
         if any(cells):
             cleaned.append((i, cells))
     width = max((max(j + 1 for j, c in enumerate(row) if c) for _, row in cleaned), default=0)
-    headers, hierarchy, names, materials = [], [], set(), []
+    headers, hierarchy, names, materials, source = [], [], set(), [], []
     columns = None
     for position, (line, row) in enumerate(cleaned):
         distinct = {_flat(c) for c in row if c}
@@ -196,6 +223,7 @@ def parse_soil_table(rows, *, permeability_unit="cm/s"):
             raise ValueError(f"{line}행 · {issues[0]}")
         names.add(_flat(name))
         materials.append(material)
+        source.append(line - 1)
     if not materials or headers:
         raise ValueError("입력할 지층과 수치가 있는 데이터 행을 확인하세요.")
-    return materials
+    return materials, source
