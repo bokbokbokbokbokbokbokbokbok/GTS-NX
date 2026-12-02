@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>CAD 건물 선택</title>
+  <title>CAD 건물·도로 선택</title>
   <style>
     :root { color-scheme: light; font-family: Inter, "Malgun Gothic", sans-serif; font-size: 13px; color:#24363e; }
     * { box-sizing:border-box; }
@@ -16,6 +16,7 @@
     button { cursor:pointer; padding:0 8px; }
     .buttons button { min-width:29px; }
     button[aria-pressed="true"] { background:#176e64; color:#fff; border-color:#176e64; }
+    #road-mode[aria-pressed="true"] { background:#334f99; border-color:#334f99; color:white; }
     #pick-status { display:block; padding:6px 8px; color:#35565e; background:#f0f6f5; font-size:12px; line-height:1.45; }
     button:hover, button:focus-visible, select:focus-visible { border-color:#167269; color:#096258; outline:1px solid #167269; }
     button:disabled { opacity:.45; cursor:default; }
@@ -33,10 +34,11 @@
   </style>
 </head>
 <body>
-  <main class="frame" aria-label="단면도에서 건물 선택">
+  <main class="frame" aria-label="단면도에서 건물과 도로 선택">
     <div class="tools">
       <div class="buttons">
-        <button id="span-mode" type="button" aria-pressed="false" title="건물 양 끝을 직접 지정">양 끝 찍기</button>
+        <button id="span-mode" type="button" aria-pressed="false">건물 양 끝 찍기</button>
+        <button id="road-mode" type="button" aria-pressed="false" hidden>도로 양 끝 찍기</button>
         <button id="cancel-span" type="button" hidden>취소</button>
       </div>
       <div class="buttons">
@@ -46,7 +48,7 @@
       </div>
     </div>
     <output id="pick-status" role="status" aria-live="polite">건물 안을 클릭하세요. 선이 끊긴 건물은 양 끝을 찍으세요.</output>
-    <canvas tabindex="0" id="cad-surface" aria-label="CAD 단면도. 건물 안을 클릭하거나 양 끝을 찍어 건물을 지정하세요. 끌면 이동하고 휠로 확대합니다."></canvas>
+    <canvas tabindex="0" id="cad-surface" aria-label="CAD 단면도. 건물 안을 클릭하거나 건물 또는 도로의 양 끝을 지정하세요. 번호를 클릭하면 해당 하중을 편집할 수 있습니다. 끌면 이동하고 휠로 확대합니다."></canvas>
     <div class="foot"><output id="coordinates">CAD 좌표</output><output id="hover-name"></output></div>
     <details id="keyboard">
       <summary>도형 목록에서 선택</summary>
@@ -54,6 +56,6 @@
     </details>
     <span id="announcement" class="sr" aria-live="polite"></span>
   </main>
-  <script src="viewer.js"></script>
+  <script src="viewer.js?v=road-1"></script>
 </body>
 </html>
