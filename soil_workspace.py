@@ -13,6 +13,7 @@ from soil_regions import build_soil_regions
 
 _COLORS = ("#a66737", "#4d8872", "#6676a6", "#ad665e", "#8b7543", "#846496", "#387e94")
 _CLEAR = "unassign"
+_SOIL_CATEGORIES = ("매립층", "퇴적층", "풍화토", "풍화암", "암질", "암반등급", "단층파쇄대")
 
 
 def _new_material(number):
@@ -118,6 +119,29 @@ def render_material_editor(drawing, coupled, table_panel=None):
     return draft
 
 
+def _cad_soil_options(draft, rows):
+    from soil_materials import material_issues
+    from soil_reinforcement import variant_name
+
+    extra = draft.get("table_metadata", {}).get("values_by_material_id", {})
+    options = []
+    for row in rows:
+        ident, name = row["id"], row["name"]
+        if material_issues([row], coupled=False):
+            continue
+        category = next((value.strip() for key, value in extra.get(ident, {}).items()
+                         if key.strip() in ("분류", "카테고리", "대분류") and value.strip()), None)
+        if category is None:
+            category = next((group for group in _SOIL_CATEGORIES
+                             if name == group or name.startswith(group + " ")), "기타 지반")
+        size, count = draft.get("pipe_choices", {}).get(ident, (None, None))
+        label = variant_name(name, size, count) if size in ("small", "large") and count in (2, 3) else name
+        options.append({"id": ident, "category": category, "name": label, "color": _color(ident)})
+    if draft["assignments"]:
+        options.append({"id": _CLEAR, "category": "배정 관리", "name": "배정 해제", "color": "#687580"})
+    return options
+
+
 def prepare_soil_picker(draft, drawing, inspection, unit, scale, coupled, digest):
     from soil_reinforcement import attach_reinforcements, variant_name
     rows = [m.copy() for m in draft["materials"]]
@@ -155,7 +179,7 @@ def prepare_soil_picker(draft, drawing, inspection, unit, scale, coupled, digest
     elif not regions:
         st.caption("닫힌 지층 영역을 찾지 못했습니다. 단면에서 지층 경계가 외곽선과 연결되어 있는지 확인하세요.")
     else:
-        st.caption(f"도면에 배정한 지층 {len(assigned)}곳 · ‘지층 지정’을 누르고 영역 안쪽을 클릭하세요.")
+        st.caption(f"도면에 배정한 지층 {len(assigned)}곳 · CAD에서 지반을 고르고 영역 안쪽을 클릭하세요.")
     context = (drawing["sha256"], active, active_name, size, count, draft.get("pipe_stages", {}).get(active))
     if draft.get("context") != context:
         draft.update(context=context, scope=uuid4().hex, seen=[])
@@ -174,21 +198,31 @@ def prepare_soil_picker(draft, drawing, inspection, unit, scale, coupled, digest
     def label(rid, mid):
         return variant_name(names[mid], *reinforced[rid]) if rid in reinforced else names[mid]
     return {"scope_id": draft["scope"], "regions": regions, "active_name": active_name or None,
+            "active_id": active, "options": _cad_soil_options(draft, rows),
             "active_color": "#687580" if active == _CLEAR else _color(active),
             "assignments": {rid: {"name": label(rid, mid), "color": _color(mid)} for rid, mid in assigned.items() if mid in names}}
 
 
 def accept_soil_picks(draft, message, drawing_id, soil):
-    if not isinstance(message, dict) or message.get("view_id") != drawing_id or not soil["active_name"]:
+    if not isinstance(message, dict) or message.get("view_id") != drawing_id:
         return False
     events = message.get("events", [message])
     if not isinstance(events, list):
         return False
     by_id = {r["id"] for r in soil["regions"]}
+    options = {option["id"]: option for option in soil.get("options", [])}
     changed = False
     for event in events[-32:]:
         if (not isinstance(event, dict) or event.get("kind") != "soil_region" or event.get("view_id") != drawing_id
-                or event.get("soil_scope_id") != soil["scope_id"] or event.get("material_name") != soil["active_name"]):
+                or event.get("soil_scope_id") != soil["scope_id"]):
+            continue
+        target_id = event.get("material_id", draft["selected"])
+        if not isinstance(target_id, str):
+            continue
+        if "material_id" in event:
+            if target_id not in options or options[target_id]["name"] != event.get("material_name"):
+                continue
+        elif not soil["active_name"] or event.get("material_name") != soil["active_name"]:
             continue
         rid, nonce = event.get("id"), event.get("nonce")
         if (not isinstance(rid, str) or rid not in by_id or not isinstance(nonce, str)
@@ -197,17 +231,17 @@ def accept_soil_picks(draft, message, drawing_id, soil):
         draft["seen"].append(nonce)
         reinforced = draft.setdefault("reinforced_regions", {})
         stages = draft.setdefault("region_stages", {})
-        if draft["selected"] == _CLEAR:
+        if target_id == _CLEAR:
             changed |= draft["assignments"].pop(rid, None) is not None
             reinforced.pop(rid, None)
             stages.pop(rid, None)
         else:
-            size, count = draft.get("pipe_choices", {}).get(draft["selected"], ("none", None))
+            size, count = draft.get("pipe_choices", {}).get(target_id, ("none", None))
             target = (size, count) if size != "none" and count in (2, 3) else None
-            stage = (draft.get("pipe_stages", {}).get(draft["selected"]) or None) if target else None
-            changed |= (draft["assignments"].get(rid) != draft["selected"] or reinforced.get(rid) != target
+            stage = (draft.get("pipe_stages", {}).get(target_id) or None) if target else None
+            changed |= (draft["assignments"].get(rid) != target_id or reinforced.get(rid) != target
                         or stages.get(rid) != stage)
-            draft["assignments"][rid] = draft["selected"]
+            draft["assignments"][rid] = target_id
             if target:
                 reinforced[rid] = target
             else:
