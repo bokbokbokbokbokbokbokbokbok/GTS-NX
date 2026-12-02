@@ -3,10 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>CAD 건물·도로 선택</title>
+  <title>CAD 단면 미리보기</title>
   <style>
     :root { color-scheme: light; font-family: Inter, "Malgun Gothic", sans-serif; font-size: 13px; color:#24363e; }
     * { box-sizing:border-box; }
+    [hidden] { display:none !important; }
     body { margin:0; }
     .frame { border:1px solid #c9d6da; border-radius:8px; overflow:hidden; background:#f7fafb; }
     .tools, .foot, .choice { display:flex; gap:7px; align-items:center; }
@@ -17,6 +18,12 @@
     .buttons button { min-width:29px; }
     button[aria-pressed="true"] { background:#176e64; color:#fff; border-color:#176e64; }
     #road-mode[aria-pressed="true"] { background:#334f99; border-color:#334f99; color:white; }
+    #soil-mode[aria-pressed="true"] { background:#765338; border-color:#765338; color:white; }
+    .water-tools,.water-legend { display:flex; gap:5px; align-items:center; flex-wrap:wrap; padding:5px 8px; background:white; border-top:1px solid #dde5e7; }
+    .water-tools button[aria-pressed="true"] { background:#006784; border-color:#006784; color:white; }
+    .water-legend { font-size:12px; color:#39535d; column-gap:12px; }
+    .water-legend span:before { content:""; display:inline-block; width:22px; margin-right:5px; vertical-align:middle; border-top:2px dashed #087594; }
+    #legend-result:before { border-top:3px solid #a64164; }
     #pick-status { display:block; padding:6px 8px; color:#35565e; background:#f0f6f5; font-size:12px; line-height:1.45; }
     button:hover, button:focus-visible, select:focus-visible { border-color:#167269; color:#096258; outline:1px solid #167269; }
     button:disabled { opacity:.45; cursor:default; }
@@ -34,9 +41,10 @@
   </style>
 </head>
 <body>
-  <main class="frame" aria-label="단면도에서 건물과 도로 선택">
+  <main class="frame" aria-label="CAD 단면 미리보기">
     <div class="tools">
       <div class="buttons">
+        <button id="soil-mode" type="button" aria-pressed="false" hidden>지층 지정</button>
         <button id="road-mode" type="button" aria-pressed="false" hidden>도로 선 선택</button>
         <button id="cancel-road" type="button" hidden>취소</button>
       </div>
@@ -46,15 +54,26 @@
         <button id="fit" type="button" aria-label="도면 전체 보기">전체</button>
       </div>
     </div>
+    <div class="water-tools" id="water-tools" role="group" aria-label="지하수 설정" hidden>
+      <button id="water-reference" type="button" aria-pressed="false">기준점 선택</button>
+      <button id="water-profile" type="button" aria-pressed="false">수위선 선택</button>
+      <button id="water-pump" type="button" aria-pressed="false">양수 위치 선택</button>
+      <button id="water-boundary-left" type="button" aria-pressed="false">좌측 경계 선택</button>
+      <button id="water-boundary-right" type="button" aria-pressed="false">우측 경계 선택</button>
+    </div>
     <output id="pick-status" role="status" aria-live="polite">건물 안을 클릭해 선택하세요.</output>
     <canvas tabindex="0" id="cad-surface" aria-label="CAD 단면도. 건물 안을 클릭해 선택하세요. 도로는 도로 선 선택을 누른 뒤 실제 도로선을 클릭하세요. 번호를 클릭하면 하중을 편집합니다. 끌면 이동하고 휠로 확대합니다."></canvas>
     <div class="foot"><output id="coordinates">CAD 좌표</output><output id="hover-name"></output></div>
+    <div id="water-legend" class="water-legend" aria-label="수위선 범례" hidden>
+      <span id="legend-profile">입력 지하수위</span><span id="legend-result">계산 수위</span>
+      <span id="water-heads" class="sr"></span>
+    </div>
     <details id="keyboard">
       <summary>도형 목록에서 선택</summary>
       <div class="choice"><select id="candidate" aria-label="선택 가능한 CAD 도형"></select><button id="choose" type="button">건물 선택</button></div>
     </details>
     <span id="announcement" class="sr" aria-live="polite"></span>
   </main>
-  <script src="viewer.js?v=road-line-2"></script>
+  <script src="viewer.js?v=soil-1"></script>
 </body>
 </html>
