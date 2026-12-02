@@ -232,6 +232,7 @@ def _inspect_document(doc, include_layers, compact):
     hidden_layers = {layer.dxf.name.casefold() for layer in doc.layers if layer.is_off() or layer.is_frozen()}
     counts, skipped = Counter(), Counter()
     geometry = []
+    xlines = []
     visited = expanded = total_points = displayed = 0
     max_visits = _OVERVIEW_MAX_VISITS if compact else _MAX_VISITS
     max_entities = _OVERVIEW_MAX_ENTITIES if compact else _MAX_ENTITIES
@@ -295,6 +296,13 @@ def _inspect_document(doc, include_layers, compact):
                             raise SectionSizeLimit(f"배열 블록 전개가 {max_visits:,}개를 초과합니다.")
                     instance = f"{handle}[{index}]" if array else handle
                     visit(block, insert.matrix44() @ transform, layer, names + (name,), instances + (instance,))
+                continue
+            if kind == "XLINE":
+                base = transform.transform(entity.dxf.start)
+                direction = transform.transform_direction(entity.dxf.unit_vector)
+                if (abs(direction.x) > 1e-8 * abs(direction.y)
+                        and all(math.isfinite(v) for v in (base.x, base.y, direction.x, direction.y))):
+                    xlines.append((base.x, base.y, direction.x, direction.y))
                 continue
             if kind not in _GEOMETRY or (kind == "POLYLINE" and (entity.is_poly_face_mesh or entity.is_polygon_mesh)):
                 skipped[kind] += 1
@@ -373,6 +381,6 @@ def _inspect_document(doc, include_layers, compact):
         notices.append("외부 참조, 정의가 없는 블록, 클리핑된 블록은 제외했습니다.")
     return {"format": "DXF", "insunits": int(doc.header.get("$INSUNITS", 0)),
             "counts": [{"layer": l, "type": t, "count": n} for (l, t), n in sorted(counts.items())],
-            "geometry": geometry, "display_count": displayed, "skipped": dict(skipped), "notices": notices,
+            "geometry": geometry, "water_xlines": xlines, "display_count": displayed, "skipped": dict(skipped), "notices": notices,
             "bounds": [minimum[0], minimum[1], maximum[0], maximum[1]] if displayed else None,
             "z_range": [minimum[2], maximum[2]] if displayed else None, **extra}

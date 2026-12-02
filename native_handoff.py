@@ -1,11 +1,110 @@
 """Export the current GeoNX model as editable design data for preparing a GTS NX model."""
 
 import csv
+import hashlib
 import io
 import json
+import math
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import ezdxf
+from shapely.geometry import Polygon
+
+from groundwater import _profile
+
+
+def _signed_payload_for_drawing(plan, schema, drawing_sha256):
+    if not isinstance(plan, dict) or plan.get("valid") is not True:
+        return None
+    payload = plan.get("payload")
+    if (not isinstance(payload, dict) or payload.get("schema") != schema or not drawing_sha256
+            or payload.get("drawing_sha256") != drawing_sha256 or payload.get("coordinate_system") != "section XY"
+            or payload.get("drawing_unit") not in ("m", "mm", "cm", "ft", "in")):
+        return None
+    try:
+        encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False, sort_keys=True,
+                             separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return payload if hashlib.sha256(encoded).hexdigest() == plan.get("sha256") else None
+
+
+def groundwater_plan_for_drawing(plan, drawing_sha256):
+    """Use only a complete plan signed for this DWG and its current water inputs."""
+    payload = _signed_payload_for_drawing(plan, "gts-groundwater-v1", drawing_sha256)
+    if payload is None:
+        return None
+    initial = payload.get("initial")
+    if (not isinstance(initial, dict) or initial.get("complete") is not True
+            or initial.get("mode") not in ("cad", "depth", "elevation")):
+        return None
+    try:
+        interval = payload.get("x_range_m")
+        heads = [initial.get("left_head_m"), initial.get("right_head_m")]
+        if (not isinstance(interval, list) or len(interval) != 2
+                or not all(type(v) in (int, float) and math.isfinite(v) for v in [*interval, *heads])
+                or not 0 < interval[1] - interval[0] < math.inf):
+            return None
+        points = _profile(initial.get("points_m"))
+        if [points[0][0], points[-1][0]] != interval or [points[0][1], points[-1][1]] != heads:
+            return None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return plan
+
+
+def soil_plan_for_drawing(plan, drawing_sha256, coupled):
+    """Check assigned CAD material regions before requesting a native model change."""
+    from soil_materials import material_issues
+
+    payload = _signed_payload_for_drawing(plan, "gts-soils-v1", drawing_sha256)
+    if payload is None or plan.get("active") is not True or payload.get("unassigned_regions") != "require_model_material":
+        return None
+    materials, regions = payload.get("materials"), payload.get("regions")
+    if (not isinstance(materials, list) or not materials or not all(isinstance(m, dict) for m in materials)
+            or not isinstance(regions, list) or not regions or material_issues(materials, coupled)):
+        return None
+    material_ids = {m["id"] for m in materials}
+    region_ids = set()
+    for region in regions:
+        if not isinstance(region, dict):
+            return None
+        region_id, material_id, rings = region.get("id"), region.get("material_id"), region.get("rings_m")
+        if (not isinstance(region_id, str) or not region_id.strip() or region_id in region_ids
+                or not isinstance(material_id, str) or material_id not in material_ids
+                or not isinstance(rings, list) or not rings):
+            return None
+        for ring in rings:
+            if (not isinstance(ring, list) or len(ring) < 4 or ring[0] != ring[-1]
+                    or not all(isinstance(p, list) and len(p) == 2 and
+                               all(type(v) in (float, int) and -1e308 < v < 1e308 for v in p) for p in ring)):
+                return None
+        polygon = Polygon(rings[0], rings[1:])
+        if not polygon.is_valid or not 0 < polygon.area < math.inf:
+            return None
+        if "reinforcement" in region:
+            from soil_reinforcement import valid_region_reinforcement
+            if not valid_region_reinforcement(region, materials):
+                return None
+        region_ids.add(region_id)
+    return plan
+
+
+def solver_water_stages(result):
+    """Read native phreatic lines in the drawing section's metre coordinate system."""
+    if (not isinstance(result, dict) or result.get("schema") != "gts-groundwater-result-v1"
+            or result.get("source") != "GTS NX" or result.get("unit") != "m"
+            or result.get("coordinate_system") != "section XY"):
+        raise ValueError("작업 서버의 GTS NX 단계별 수위선 형식과 좌표계를 확인하세요.")
+    stages = result.get("stages")
+    if not isinstance(stages, dict) or not stages:
+        raise ValueError("작업 서버가 단계별 GTS NX 수위선을 제공하지 않았습니다.")
+    profiles = {}
+    for name, points in stages.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("결과 수위선에 단계명과 두 개 이상의 좌표가 필요합니다.")
+        profiles[name] = _profile(points)
+    return profiles
 
 
 def _csv(header, rows):

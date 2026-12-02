@@ -20,7 +20,8 @@ _CAD_UNITS = {0: "미지정", 1: "in", 2: "ft", 4: "mm", 5: "cm", 6: "m"}
 def _drawing_changed():
     for key in ("section_drawing", "section_geometry", "section_supports_road_lines", "section_error", "section_loads",
                 "native_job", "native_job_files", "native_job_status",
-                "building_selection", "pick_target_cache"):
+                "building_selection", "pick_target_cache", "water_draft", "section_groundwater",
+                "section_water_result", "soil_draft", "soil_regions_cache", "section_soils"):
         st.session_state.pop(key, None)
     st.session_state.pop("native_job_input", None)
 
@@ -189,14 +190,22 @@ def _edit_pressures(selection, drawing, unit):
         st.caption(f"건물 {len(items)}동 · 도로 {len(roads)}구간 · 단면 종방향 1 m당 하향 합력 {total:,.3f} kN")
 
 
-def render_drawing():
+def render_drawing(analysis_type="construction_stage"):
+    coupled = analysis_type == "seepage_stress"
+    if not coupled:
+        st.session_state.pop("section_groundwater", None)
+        st.session_state.pop("section_water_result", None)
+        if "water_draft" in st.session_state:
+            st.session_state["water_draft"].pop("context", None)
     left, right = st.columns([1.1, 1.25], gap="large")
     with left:
         upload = st.file_uploader("단면 DWG 업로드", type=["dwg"], key="section_dwg", on_change=_drawing_changed)
     with right:
         st.subheader("CAD 단면 미리보기")
     if upload is None:
-        right.caption("DWG를 올린 뒤 건물 안쪽이나 도로선을 클릭해 하중을 지정하세요.")
+        if coupled:
+            left.caption("단면 DWG를 올리면 굴착 전 지하수위를 입력할 수 있습니다.")
+        right.caption("DWG를 올리면 도면에서 지층과 건물, 도로를 선택할 수 있습니다.")
         return
     state = st.session_state
     if "section_drawing" not in state:
@@ -208,7 +217,12 @@ def render_drawing():
             return
         state["section_drawing"] = {"name": Path(upload.name).name, "sha256": hashlib.sha256(data).hexdigest(), "data": data}
     drawing = state["section_drawing"]
-    if "section_geometry" in state and not state.get("section_supports_road_lines"):
+    from soil_workspace import accept_soil_picks, prepare_soil_picker, render_material_editor
+    with left:
+        draft = render_material_editor(drawing, coupled)
+        soil_panel = st.container()
+    if "section_geometry" in state and (not state.get("section_supports_road_lines")
+                                        or (coupled and "water_xlines" not in state["section_geometry"])):
         state.pop("section_geometry")
         state.pop("pick_target_cache", None)
     if state.get("section_error") and left.button("미리보기 다시 읽기"):
@@ -230,10 +244,18 @@ def render_drawing():
                             key="section_unit_" + drawing["sha256"])
         st.caption(f'CAD에 기록된 단위 {_CAD_UNITS.get(inspection["insunits"], inspection["insunits"])} · '
                    f'표시 형상 {inspection.get("display_count", len(inspection["geometry"])):,}개')
+        with soil_panel:
+            soil = prepare_soil_picker(draft, drawing, inspection, unit, _UNITS.get(unit), coupled, _canonical_digest)
         selection = state.setdefault("building_selection", {"items": [], "next_number": 1, "active_id": None, "seen": {}})
         selection.setdefault("roads", [])
         selection.setdefault("next_road_number", 1)
+        water_panel = st.container() if coupled else None
         _edit_pressures(selection, drawing, unit)
+        water = None
+        if coupled and inspection.get("bounds"):
+            from water_workspace import render_water_settings
+            with water_panel:
+                water = render_water_settings(drawing, inspection, unit, _UNITS.get(unit), _canonical_digest)
     with right:
         if inspection["geometry"] or inspection.get("overview"):
             cached = state.get("pick_target_cache")
@@ -244,8 +266,15 @@ def render_drawing():
             road_id = selection.get("active_road_id")
             event = cad_picker(inspection["geometry"], targets, selection["items"], None if road_id else selection["active_id"],
                                view_id, key="cad_picker_" + view_id, overview=inspection.get("overview"),
-                               bounds=inspection.get("bounds"), roads=selection["roads"], active_road_id=road_id)
-            if _accept_picks(selection, event, view_id, targets, inspection):
+                               bounds=inspection.get("bounds"), roads=selection["roads"], active_road_id=road_id,
+                               water=water, soil=soil)
+            changed = _accept_picks(selection, event, view_id, targets, inspection)
+            if soil and event:
+                changed |= accept_soil_picks(draft, event, view_id, soil)
+            if water and event:
+                from water_workspace import accept_water_picks
+                changed |= accept_water_picks(state["water_draft"], event, view_id, water, inspection)
+            if changed:
                 st.rerun()
         else:
             st.info("모델 공간에서 표시할 2D 형상을 찾지 못했습니다.")
