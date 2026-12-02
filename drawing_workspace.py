@@ -100,6 +100,25 @@ def _accept_picks(selection, message, view_id, targets, inspection):
         if not isinstance(nonce, str) or not nonce or len(nonce) > 128 or nonce in seen:
             continue
         seen.append(nonce)
+        if event.get("kind") in ("load_pressure", "load_remove"):
+            group, active = (("roads", "active_road_id") if event.get("object_type") == "road"
+                             else ("items", "active_id"))
+            item = next((item for item in selection[group] if item["id"] == ident), None)
+            if item is None:
+                continue
+            if event["kind"] == "load_remove":
+                selection[group].remove(item)
+                if group == "items":
+                    selected.discard(ident)
+                if selection.get(active) == ident:
+                    selection[active] = selection[group][-1]["id"] if selection[group] else None
+                changed = True
+            else:
+                pressure = event.get("pressure_kpa")
+                if type(pressure) in (int, float) and 0 <= pressure < math.inf:
+                    changed |= item["pressure_kpa"] != pressure
+                    item["pressure_kpa"] = pressure
+            continue
         if event.get("kind") in ("road_line", "road_focus"):
             changed |= _accept_road_pick(selection, event, inspection)
             continue
@@ -117,51 +136,8 @@ def _accept_picks(selection, message, view_id, targets, inspection):
     return changed
 
 
-def _edit_road_pressures(selection, drawing_id):
-    roads = selection["roads"]
-    st.subheader("도로 교통하중")
-    if not roads:
-        selection["new_road_pressure"] = st.number_input(
-            "도로 교통하중 (kPa)", min_value=0.0, value=selection.get("new_road_pressure", 13.0),
-            key="new_road_q_" + drawing_id)
-        st.caption("‘도로 선 선택’을 누르고 노면선을 클릭하세요. 도로 폭이 수직선 두 개로 표시된 도면은 두 경계선을 차례로 클릭하세요.")
-    for road in roads:
-        number = road["number"]
-        prefix = "현재 선택 · " if road["id"] == selection.get("active_road_id") else ""
-        st.caption(f'{prefix}{number}번 도로 · 도면 X {road["x_min"]:g} ~ {road["x_max"]:g}')
-        pressure, remove = st.columns([3, 1], vertical_alignment="bottom")
-        key = f'{drawing_id}_{number}'
-        road["pressure_kpa"] = pressure.number_input(f"{number}번 도로 교통하중 (kPa)", min_value=0.0,
-                                                    value=road["pressure_kpa"], key="road_q_" + key)
-        if remove.button("제외", key="remove_road_" + key, help=f"{number}번 도로 제외"):
-            roads.remove(road)
-            if selection.get("active_road_id") == road["id"]:
-                selection["active_road_id"] = roads[-1]["id"] if roads else None
-            st.rerun()
-
-
-def _edit_pressures(selection, drawing, unit):
+def _publish_pressures(selection, drawing, unit):
     items = selection["items"]
-    st.subheader(f"선택한 건물 {len(items)}동")
-    if items and not selection.get("active_road_id"):
-        active = next(item for item in items if item["id"] == selection["active_id"])
-        st.caption(f'현재 선택 · {active["number"]}번 건물 · 도면 X {active["x_min"]:g} ~ {active["x_max"]:g}')
-    elif not items:
-        st.caption("미리보기에서 하중을 적용할 건물을 순서대로 클릭하세요.")
-    for item in items:
-        number = item["number"]
-        pressure, remove = st.columns([3, 1], vertical_alignment="bottom")
-        key = f'{drawing["sha256"]}_{number}'
-        q = pressure.number_input(f"{number}번 건물 하중 (kPa)", min_value=0.0, value=item["pressure_kpa"],
-                                  placeholder="하중 입력", key="pressure_" + key,
-                                  help=f'도면 X {item["x_min"]:g} ~ {item["x_max"]:g} · 수직 하향 등분포하중')
-        if remove.button("제외", key="remove_" + key, help=f"{number}번 건물 제외"):
-            items.remove(item)
-            if selection["active_id"] == item["id"]:
-                selection["active_id"] = items[-1]["id"] if items else None
-            st.rerun()
-        item["pressure_kpa"] = q
-    _edit_road_pressures(selection, drawing["sha256"])
     loads, missing = [], []
     roads = selection["roads"]
     for kind, label, group in [("building", "건물", items), ("road", "도로 교통하중", roads)]:
@@ -215,9 +191,9 @@ def render_drawing(analysis_type="construction_stage"):
     drawing = state["section_drawing"]
     from soil_workspace import accept_soil_picks, prepare_soil_picker, render_material_editor
     table_panel = st.container()
-    left, right = st.columns([1.1, 1.25], gap="large")
+    left, right = st.columns([1, 2.3], gap="large")
     with left:
-        draft = render_material_editor(drawing, coupled, table_panel=table_panel)
+        draft = render_material_editor(drawing, table_panel=table_panel)
         soil_panel = st.container()
     right.subheader("CAD 단면 미리보기")
     if "section_geometry" in state and (not state.get("section_supports_road_lines")
@@ -249,7 +225,7 @@ def render_drawing(analysis_type="construction_stage"):
         selection.setdefault("roads", [])
         selection.setdefault("next_road_number", 1)
         water_panel = st.container() if coupled else None
-        _edit_pressures(selection, drawing, unit)
+        _publish_pressures(selection, drawing, unit)
         water = None
         if coupled and inspection.get("bounds"):
             from water_workspace import render_water_settings

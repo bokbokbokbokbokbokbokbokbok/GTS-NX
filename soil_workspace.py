@@ -1,7 +1,7 @@
 """Edit geotechnical design values and assign materials to faces of the uploaded DWG."""
 
 import json
-import hashlib
+import math
 from pathlib import Path
 from uuid import uuid4
 
@@ -24,104 +24,19 @@ def _color(ident):
     return _COLORS[(int(ident.split("-")[1])-1) % len(_COLORS)]
 
 
-def _add_material(draft):
-    number = draft["next_number"]
-    draft["materials"].append(_new_material(number))
-    draft["next_number"] += 1
-    draft["selected"] = f"soil-{number}"
-
-
-def _remove_material(draft, ident):
-    draft["materials"] = [m for m in draft["materials"] if m["id"] != ident]
-    draft["assignments"] = {rid: mid for rid, mid in draft["assignments"].items() if mid != ident}
-    draft.get("table_metadata", {}).get("values_by_material_id", {}).pop(ident, None)
-    if "reinforced_regions" in draft:
-        draft["reinforced_regions"] = {rid: spec for rid, spec in draft["reinforced_regions"].items()
-                                        if rid in draft["assignments"]}
-    if "region_stages" in draft:
-        draft["region_stages"] = {rid: stage for rid, stage in draft["region_stages"].items() if rid in draft["assignments"]}
-    if draft["materials"]:
-        draft["selected"] = draft["materials"][0]["id"]
-    else:
-        _add_material(draft)
-
-
-def _rename_material(row, key):
-    row["name"] = st.session_state[key].strip()
-
-
-def _select_material(draft, key):
-    draft["selected"] = st.session_state[key]
-
-
-def _edit_soil_field(row, field, widget_key):
-    row[field] = st.session_state[widget_key]
-
-
-def render_material_editor(drawing, coupled, table_panel=None):
-    state = st.session_state
-    draft = state.setdefault("soil_draft", {"materials": [_new_material(1)], "next_number": 2,
-                                            "assignments": {}, "isotropic": {}})
-    prefix = "soil_" + drawing["sha256"]
+def render_material_editor(drawing, table_panel=None):
+    draft = st.session_state.setdefault("soil_draft", {"materials": [_new_material(1)], "next_number": 2,
+                                                       "assignments": {}, "isotropic": {}, "selected": "soil-1"})
     from soil_table_import import render_table_import
     with table_panel if table_panel is not None else st.container():
         st.subheader("설계지반정수")
         render_table_import(draft, drawing["sha256"])
-    rows = draft["materials"]
-    names = {m["id"]: m["name"] or "새 지반 " + m["id"].split("-")[1] for m in rows}
-    if draft["assignments"]:
-        names[_CLEAR] = "배정 해제"
-    selected = draft.get("selected")
-    if selected not in names:
-        selected = rows[0]["id"]
-    choices = hashlib.sha256(json.dumps(names, ensure_ascii=False).encode()).hexdigest()[:16]
-    picker_key = f"{prefix}_active_{choices}_{draft.get('revision', 0)}"
-    pick, add = st.columns([3, 1], vertical_alignment="bottom")
-    ident = pick.selectbox("배정할 지반", options=list(names), index=list(names).index(selected),
-                           format_func=names.get, key=picker_key, on_change=_select_material, args=(draft, picker_key))
-    add.button("지반 추가", on_click=_add_material, args=(draft,), key=prefix + "_add")
-    draft["selected"] = ident
-    if ident == _CLEAR:
-        st.caption("지층 지정 도구로 배정을 해제할 영역을 클릭하세요.")
-        return draft
-    row = next(m for m in rows if m["id"] == ident)
-    record_key = f"{prefix}_{ident}_{draft.get('revision', 0)}"
-    name_key = record_key + "_name"
-    row["name"] = st.text_input("지반명", value=row["name"], key=name_key,
-                                placeholder="예: 매립층, 풍화토, 풍화암", on_change=_rename_material,
-                                args=(row, name_key)).strip()
-    hints = {"young_modulus_mpa": "1 MPa = 1,000 kPa",
-             "poisson_ratio": "−1보다 크고 0.5보다 작은 값을 입력하세요.",
-             "saturated_unit_weight_kn_m3": "침투-응력 연계해석에 필요합니다."}
-    for group in (list(FIELDS)[:3], list(FIELDS)[3:6]):
-        for column, field in zip(st.columns(3), group):
-            row[field] = column.number_input(FIELDS[field], value=row[field], key=record_key + field,
-                                             format="%.9g", placeholder="값 입력", help=hints.get(field),
-                                             on_change=_edit_soil_field, args=(row, field, record_key + field))
-    if coupled:
-        same = st.checkbox("수평·수직 투수계수 동일 (ky = kx)", value=draft["isotropic"].get(ident, True),
-                           key=record_key + "_isotropic")
-        draft["isotropic"][ident] = same
-        left, right = st.columns(2)
-        field = "kx_m_s"
-        row[field] = left.number_input(FIELDS[field], value=row[field], key=record_key + field,
-                                       format="%.8g", placeholder="예: 1e-7", on_change=_edit_soil_field,
-                                       args=(row, field, record_key + field))
-        if not same:
-            field = "ky_m_s"
-            row[field] = right.number_input(FIELDS[field], value=row[field], key=record_key + field,
-                                            format="%.8g", placeholder="값 입력")
-    from soil_reinforcement import render_reinforcement
-    render_reinforcement(draft, row, record_key)
-    if len(rows) > 1 or row["name"]:
-        st.button("선택한 지반 삭제", key=record_key + "_delete", on_click=_remove_material,
-                  args=(draft, ident), help="이 지반과 연결한 영역 배정도 해제됩니다.")
     return draft
 
 
 def _cad_soil_options(draft, rows):
     from soil_materials import material_issues
-    from soil_reinforcement import variant_name
+    from pipe_reinforcement import pipe_parameters, reinforcement_properties
 
     extra = draft.get("table_metadata", {}).get("values_by_material_id", {})
     options = []
@@ -134,9 +49,19 @@ def _cad_soil_options(draft, rows):
         if category is None:
             category = next((group for group in _SOIL_CATEGORIES
                              if name == group or name.startswith(group + " ")), "기타 지반")
-        size, count = draft.get("pipe_choices", {}).get(ident, (None, None))
-        label = variant_name(name, size, count) if size in ("small", "large") and count in (2, 3) else name
-        options.append({"id": ident, "category": category, "name": label, "color": _color(ident)})
+        modulus, cohesion = row["young_modulus_mpa"], row["cohesion_kpa"]
+        variants = {}
+        for size in ("small", "large"):
+            for count in (2, 3):
+                try:
+                    result = reinforcement_properties(modulus, cohesion, pipe_parameters(size, count))
+                except (ValueError, OverflowError):
+                    continue
+                variants[f"{size}-{count}"] = {field: result[field] for field in ("young_modulus_mpa", "cohesion_kpa")}
+        options.append({"id": ident, "category": category, "name": name, "color": _color(ident),
+                        "young_modulus_mpa": modulus, "cohesion_kpa": cohesion, "variants": variants,
+                        "saturated_weight": row.get("saturated_unit_weight_kn_m3"), "ky": row.get("ky_m_s"),
+                        "isotropic": draft["isotropic"].get(ident, True)})
     if draft["assignments"]:
         options.append({"id": _CLEAR, "category": "배정 관리", "name": "배정 해제", "color": "#687580"})
     return options
@@ -151,7 +76,7 @@ def prepare_soil_picker(draft, drawing, inspection, unit, scale, coupled, digest
         elif draft["isotropic"].get(row["id"], True):
             row["ky_m_s"] = row["kx_m_s"]
     names = {m["id"]: m["name"] for m in rows}
-    active = draft["selected"]
+    active = draft.get("selected", rows[0]["id"])
     active_name = "배정 해제" if active == _CLEAR else names[active]
     size, count = draft.get("pipe_choices", {}).get(active, ("none", None))
     if active != _CLEAR and size != "none":
@@ -160,7 +85,7 @@ def prepare_soil_picker(draft, drawing, inspection, unit, scale, coupled, digest
     state = st.session_state
     state["section_soils"] = {"active": has_input, "valid": False}
     if not has_input:
-        st.caption("지반명을 입력한 뒤 미리보기의 ‘지층 지정’으로 같은 지반을 여러 영역에 배정할 수 있습니다.")
+        st.caption("표에서 지반정수를 적용하면 CAD 선택 목록에 표시됩니다.")
         return None
     cached = state.get("soil_regions_cache")
     if not cached or cached["drawing"] != drawing["sha256"]:
@@ -180,7 +105,7 @@ def prepare_soil_picker(draft, drawing, inspection, unit, scale, coupled, digest
         st.caption("닫힌 지층 영역을 찾지 못했습니다. 단면에서 지층 경계가 외곽선과 연결되어 있는지 확인하세요.")
     else:
         st.caption(f"도면에 배정한 지층 {len(assigned)}곳 · CAD에서 지반을 고르고 영역 안쪽을 클릭하세요.")
-    context = (drawing["sha256"], active, active_name, size, count, draft.get("pipe_stages", {}).get(active))
+    context = (drawing["sha256"], active, active_name, size, count, draft.get("pipe_stages", {}).get(active), coupled)
     if draft.get("context") != context:
         draft.update(context=context, scope=uuid4().hex, seen=[])
     settings, problems = soil_plan(drawing["sha256"], unit, scale, rows, assigned, regions, coupled)
@@ -198,7 +123,7 @@ def prepare_soil_picker(draft, drawing, inspection, unit, scale, coupled, digest
     def label(rid, mid):
         return variant_name(names[mid], *reinforced[rid]) if rid in reinforced else names[mid]
     return {"scope_id": draft["scope"], "regions": regions, "active_name": active_name or None,
-            "active_id": active, "options": _cad_soil_options(draft, rows),
+            "active_id": active, "options": _cad_soil_options(draft, rows), "coupled": coupled,
             "active_color": "#687580" if active == _CLEAR else _color(active),
             "assignments": {rid: {"name": label(rid, mid), "color": _color(mid)} for rid, mid in assigned.items() if mid in names}}
 
@@ -228,6 +153,28 @@ def accept_soil_picks(draft, message, drawing_id, soil):
         if (not isinstance(rid, str) or rid not in by_id or not isinstance(nonce, str)
                 or not 0 < len(nonce) <= 128 or nonce in draft["seen"]):
             continue
+        if "material_id" in event and target_id != _CLEAR:
+            option = options[target_id]
+            variant = event.get("pipe", "")
+            stage = event.get("stage", "")
+            if (not isinstance(variant, str) or (variant and variant not in option["variants"])
+                    or not isinstance(stage, str) or len(stage) > 120):
+                continue
+            if soil.get("coupled") and "hydraulic" in event:
+                hydraulic = event["hydraulic"]
+                if not isinstance(hydraulic, dict):
+                    continue
+                weight, ky = hydraulic.get("saturated_weight"), hydraulic.get("ky")
+                if any(value is not None and (type(value) not in (int, float)
+                       or not 0 < value < math.inf) for value in (weight, ky)):
+                    continue
+                row = next(row for row in draft["materials"] if row["id"] == target_id)
+                changed |= (row.get("saturated_unit_weight_kn_m3") != weight
+                            or draft["isotropic"].get(target_id, True) != (ky is None)
+                            or (ky is not None and row.get("ky_m_s") != ky))
+                row["saturated_unit_weight_kn_m3"] = weight
+                draft["isotropic"][target_id] = ky is None
+                row["ky_m_s"] = row.get("kx_m_s") if ky is None else ky
         draft["seen"].append(nonce)
         reinforced = draft.setdefault("reinforced_regions", {})
         stages = draft.setdefault("region_stages", {})
@@ -236,9 +183,13 @@ def accept_soil_picks(draft, message, drawing_id, soil):
             reinforced.pop(rid, None)
             stages.pop(rid, None)
         else:
-            size, count = draft.get("pipe_choices", {}).get(target_id, ("none", None))
-            target = (size, count) if size != "none" and count in (2, 3) else None
-            stage = (draft.get("pipe_stages", {}).get(target_id) or None) if target else None
+            if "material_id" in event:
+                target = (variant.split("-")[0], int(variant[-1])) if variant else None
+                stage = (stage.strip() or None) if target else None
+            else:
+                size, count = draft.get("pipe_choices", {}).get(target_id, ("none", None))
+                target = (size, count) if size != "none" and count in (2, 3) else None
+                stage = (draft.get("pipe_stages", {}).get(target_id) or None) if target else None
             changed |= (draft["assignments"].get(rid) != target_id or reinforced.get(rid) != target
                         or stages.get(rid) != stage)
             draft["assignments"][rid] = target_id
