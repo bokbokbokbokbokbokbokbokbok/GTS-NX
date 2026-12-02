@@ -380,19 +380,11 @@ function drawBadge(item, x, y, isActive, road=false) {
 }
 
 function drawRoad(item) {
-  const y=item.y_max ?? bounds[3];
-  const [left,base]=screen(item.x_min,y), [right]=screen(item.x_max,y);
   const focused=item.id===activeRoad || item.id===hoverRoad;
   for (const s of item.segments || []) drawRoadLine(s,focused ? "#253b82" : "#48649d",focused ? 3 : 2);
-  ctx.save();
-  ctx.fillStyle=focused ? "rgba(55,87,179,.24)" : "rgba(55,87,179,.13)";
-  ctx.fillRect(left,base-3,right-left,6);
-  ctx.strokeStyle=focused ? "#253b82" : "#48649d"; ctx.lineWidth=focused ? 2.5 : 1.75;
-  ctx.beginPath(); ctx.moveTo(left,base); ctx.lineTo(right,base);
-  ctx.moveTo(left,base-5); ctx.lineTo(left,base+5);
-  ctx.moveTo(right,base-5); ctx.lineTo(right,base+5); ctx.stroke();
-  ctx.restore();
-  drawBadge(item,(left+right)/2,base,focused,true);
+  const yMax=item.y_max ?? bounds[3], yMin=item.y_min ?? yMax;
+  const [x,y]=screen(item.x_min+(item.x_max-item.x_min)/2, yMin+(yMax-yMin)/2);
+  drawBadge(item,x,y,focused,true);
 }
 
 function drawRoadLine(line,color,weight) {
@@ -523,9 +515,8 @@ function updateHover(x,y) {
     if (id==null && roadId==null) {
       const [wx,wy]=world(x,y), reach=4/camera.scale;
       for (const item of roads.values()) {
-        const onRuler=wx>=item.x_min-reach && wx<=item.x_max+reach && Math.abs(wy-(item.y_max ?? bounds[3]))<=reach;
         const onSource=item.segments?.some(s=>distanceSquared(wx,wy,[s.x1,s.y1],[s.x2,s.y2])<=reach*reach);
-        if (onRuler || onSource) { roadId=item.id; break; }
+        if (onSource) { roadId=item.id; break; }
       }
     }
   }
