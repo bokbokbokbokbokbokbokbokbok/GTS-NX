@@ -1,12 +1,13 @@
 """Read visible model-space section linework in the drawing's WCS XY coordinates."""
 
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from collections import Counter
 from functools import lru_cache
 from io import BytesIO, TextIOWrapper
 from itertools import islice
 import math
 from pathlib import Path
+import re
 from struct import Struct
 import tempfile
 
@@ -38,10 +39,51 @@ class SectionSizeLimit(ValueError):
     """The section viewer's geometry budget was reached."""
 
 
+def _road_legs(entity, transform, points):
+    """Match actual straight CAD legs to the display vertices, including mixed-bulge polylines."""
+    kind = entity.dxftype()
+    if kind not in {"LWPOLYLINE", "POLYLINE"}:
+        return ()
+    if kind == "POLYLINE" and entity.dxf.flags & 6:  # curve-fit/spline-fit vertices
+        return ()
+    if not entity.has_arc:
+        return range(len(points) - 1)
+    if kind == "LWPOLYLINE":
+        vertices = list(transform.transform_vertices(entity.vertices_in_wcs()))
+        bulges = [value for (value,) in entity.get_points("b")]
+    else:
+        vertices = list(transform.transform_vertices(entity.points_in_wcs()))
+        bulges = [v.dxf.get("bulge", 0.) for v in entity.vertices]
+    if entity.is_closed:
+        vertices.append(vertices[0])
+    # A bulge, however shallow, never supplies selectable straight chords.
+    # ezdxf may place the last sample of a curve a few ULPs off the CAD vertex.
+    # Align validated adjacent straight ends with the exact transformed originals.
+    cursor, straight = 0, []
+    for a, b, bulge in zip(vertices, vertices[1:], bulges):
+        tolerance = max(32 * math.ulp(v) for v in (*a, *b))
+        if not points[cursor].isclose(a, rel_tol=0., abs_tol=tolerance):
+            break
+        if a == b:
+            if cursor + 1 < len(points) and points[cursor + 1] == b:
+                cursor += 1
+            continue
+        end = cursor + 1
+        while end < len(points) and not points[end].isclose(b, rel_tol=0., abs_tol=tolerance):
+            end += 1
+        if end == len(points):
+            break
+        if not bulge and end == cursor + 1:
+            points[cursor], points[end] = a, b
+            straight.append(cursor)
+        cursor = end
+    return straight
+
+
 def _outline(entity, transform, *, overview=False):
     kind = entity.dxftype()
     if kind == "LINE":
-        return [transform.transform(entity.dxf.start), transform.transform(entity.dxf.end)], False
+        return [transform.transform(entity.dxf.start), transform.transform(entity.dxf.end)], False, (0,)
     point_limit = 200_000 if overview else _POINTS_PER_ENTITY
     if ((kind == "LWPOLYLINE" and len(entity) > point_limit)
             or (kind == "POLYLINE" and len(entity.vertices) > point_limit)
@@ -49,7 +91,7 @@ def _outline(entity, transform, *, overview=False):
         raise SectionSizeLimit(f"단일 도형의 점이 {point_limit:,}개를 초과합니다.")
     path = make_path(entity).transform(transform)
     if not len(path):
-        return [], False
+        return [], False, ()
     # A relative sagitta works both for a drawing in metres and one in millimetres.
     # Transform first: a non-uniform block scale can turn a circular arc into an ellipse.
     size = path.bbox().size
@@ -64,7 +106,7 @@ def _outline(entity, transform, *, overview=False):
     if points:
         # Compare in displacement coordinates, independent of the drawing's origin.
         closed = closed or points[0].distance(points[-1]) <= max(1e-12, span * 1e-12)
-    return points, closed
+    return points, closed, _road_legs(entity, transform, points)
 
 
 def _read_drawing(data):
@@ -120,6 +162,70 @@ def inspect_section_dxf(data: bytes, include_layers=None, *, adaptive=False) -> 
     return _inspect_document(doc, include_layers, compact=False)
 
 
+def _decoded_slice(encoded, start, size):
+    """Decode the enclosing base64 quanta only; the full drawing can be tens of MB."""
+    left, skip = divmod(start, 3)
+    right = (start + size + 2) // 3
+    return b64decode(encoded[left*4:right*4])[skip:skip + size]
+
+
+def _road_segment(inspection, ident):
+    if not isinstance(ident, str) or not re.fullmatch(r"(0|[1-9][0-9]{0,5}):(0|[1-9][0-9]{0,5})", ident):
+        return None
+    path_id, leg = map(int, ident.split(":"))
+    overview = inspection.get("overview")
+    if overview:
+        if path_id >= inspection["display_count"] or "road_legs" not in overview:
+            return None
+        # A checkpoint every 256 paths limits this lookup to 2 KB of headers.
+        block, index = divmod(path_id, 256)
+        headers = _decoded_slice(overview["paths"], block * 256 * _PATH.size, (index + 1) * _PATH.size)
+        counts = [size & 0x7fffffff for _, size in _PATH.iter_unpack(headers)]
+        if leg + 1 >= counts[-1]:
+            return None
+        point = inspection["path_checkpoints"][block] + sum(counts[:-1]) + leg
+        flags = _decoded_slice(overview["road_legs"], point // 8, 1)
+        if not flags[0] & (1 << (point % 8)):
+            return None
+        a, b = _XY.iter_unpack(_decoded_slice(overview["xy"], point * _XY.size, 2 * _XY.size))
+    else:
+        geometry = inspection.get("geometry", [])
+        if path_id >= len(geometry):
+            return None
+        item = geometry[path_id]
+        if leg not in item.get("road_legs", ()) or leg + 1 >= len(item["points"]):
+            return None
+        a, b = item["points"][leg:leg+2]
+    if a == b:
+        return None
+    return {"id": ident, "x1": a[0], "y1": a[1], "x2": b[0], "y2": b[1]}
+
+
+def resolve_road_selection(inspection, segments):
+    """Resolve drawing-scoped CAD IDs; posted coordinates never define model loads."""
+    if not inspection or not isinstance(segments, list) or len(segments) not in (1, 2):
+        return None
+    lines, xs, ys = [], [], []
+    for candidate in segments:
+        if not isinstance(candidate, dict):
+            return None
+        line = _road_segment(inspection, candidate.get("id"))
+        if line is None:
+            return None
+        x1, x2, y1, y2 = (line[key] for key in ("x1", "x2", "y1", "y2"))
+        dx, dy = x2 - x1, y2 - y1
+        vertical = dy != 0 and abs(dx) <= 1e-8 * abs(dy)
+        if vertical != (len(segments) == 2):
+            return None
+        xs.extend([x1 + dx / 2] if vertical else [x1, x2])
+        ys.extend([y1, y2])
+        lines.append(line)
+    left, right = min(xs), max(xs)
+    if left >= right or not math.isfinite(right-left):
+        return None
+    return {"x_min": left, "x_max": right, "y_min": min(ys), "y_max": max(ys), "segments": lines}
+
+
 def _inspect_document(doc, include_layers, compact):
     selected = None if include_layers is None else {layer.casefold() for layer in include_layers}
 
@@ -130,7 +236,8 @@ def _inspect_document(doc, include_layers, compact):
     max_visits = _OVERVIEW_MAX_VISITS if compact else _MAX_VISITS
     max_entities = _OVERVIEW_MAX_ENTITIES if compact else _MAX_ENTITIES
     max_points = _OVERVIEW_MAX_POINTS if compact else _MAX_POINTS
-    xy, paths, layer_ids = bytearray(), bytearray(), {}
+    xy, paths, road_legs, layer_ids = bytearray(), bytearray(), bytearray(), {}
+    checkpoints = []
     open_edges, closed_outlines = [], []
     candidate_edge_points = candidate_ring_points = 0
     identity = Matrix44()
@@ -195,10 +302,10 @@ def _inspect_document(doc, include_layers, compact):
             if compact and names and kind != "LINE":
                 # Tessellate repeated CAD symbols once in block space; all copies
                 # still get their individual WCS coordinates and visibility.
-                local, closed = block_outline(entity)
+                local, closed, legs = block_outline(entity)
                 vectors = list(transform.transform_vertices(local))
             else:
-                vectors, closed = _outline(entity, transform, overview=compact)
+                vectors, closed, legs = _outline(entity, transform, overview=compact)
             if len(vectors) < 2:
                 skipped["EMPTY_GEOMETRY"] += 1
                 continue
@@ -207,6 +314,13 @@ def _inspect_document(doc, include_layers, compact):
                 raise SectionSizeLimit(f"표시 범위가 도형 {max_entities:,}개 또는 좌표 {max_points:,}개를 초과합니다. 필요한 단면 범위만 내보내 주세요.")
             displayed += 1
             if compact:
+                first = total_points - len(vectors)
+                if (displayed - 1) % 256 == 0:
+                    checkpoints.append(first)
+                road_legs.extend(bytes((total_points + 7) // 8 - len(road_legs)))
+                for offset in legs:
+                    pos = first + offset
+                    road_legs[pos // 8] |= 1 << (pos % 8)
                 index = layer_ids.setdefault(layer, len(layer_ids))
                 paths.extend(_PATH.pack(index, len(vectors) | (0x80000000 if closed else 0)))
             straight = kind in {"LINE", "POLYLINE", "LWPOLYLINE"}
@@ -228,6 +342,7 @@ def _inspect_document(doc, include_layers, compact):
                     "block_path": list(names), "block_name": names[-1] if names else "",
                     "insert_path": list(instances), "handle": "/".join((*instances, handle))}
             if not compact:
+                item["road_legs"] = list(legs)
                 geometry.append(item)
             elif closed:
                 closed_outlines.append(item)
@@ -249,8 +364,9 @@ def _inspect_document(doc, include_layers, compact):
     if compact:
         geometry = (open_edges or []) + (closed_outlines or [])
         extra["overview"] = {"layers": list(layer_ids), "paths": b64encode(paths).decode("ascii"),
-                             "xy": b64encode(xy).decode("ascii")}
-        notices.append("대형 도면의 곡선은 간략히 표시합니다. 외곽선이 잡히지 않는 건물은 ‘양 끝 찍기’로 하중 범위를 입력하세요.")
+                             "xy": b64encode(xy).decode("ascii"), "road_legs": b64encode(road_legs).decode("ascii")}
+        extra["path_checkpoints"] = checkpoints
+        notices.append("대형 도면의 곡선은 간략히 표시합니다.")
     if displayed and maximum[2] - minimum[2] > 1e-9:
         notices.append("도형의 Z좌표가 서로 다릅니다. 이 미리보기는 WCS의 X·Y 좌표를 표시합니다.")
     if skipped["EXTERNAL_OR_MISSING_BLOCK"] or skipped["CLIPPED_INSERT"]:

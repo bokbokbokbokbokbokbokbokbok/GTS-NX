@@ -18,6 +18,18 @@ _FILE_LABELS = {
     "nfxp": ("결과 파일 준비", "해석 결과"),
 }
 
+_ANALYSIS_LABELS = {"construction_stage": "시공단계해석", "seepage_stress": "침투-응력 연계해석"}
+
+
+def render_analysis_choice():
+    mode = st.radio("해석 유형", list(_ANALYSIS_LABELS), format_func=_ANALYSIS_LABELS.get,
+                    horizontal=True, key="analysis_type")
+    if mode == "seepage_stress":
+        st.caption("침투에 따른 간극수압을 시공단계의 지반 응력과 변위 검토에 반영합니다.")
+    else:
+        st.caption("굴착과 지보재 설치 단계별로 지반 응력과 변위를 검토합니다.")
+    return mode
+
 
 def _download(label, name, data, key):
     st.download_button(label, data, file_name=name, mime="application/octet-stream",
@@ -49,7 +61,6 @@ def _catalog_download(item, kind):
 
 
 def _catalog(models=None):
-    st.session_state.pop("catalog_load_case", None)
     st.caption("보관 폴더에서 단면과 계산 조건을 선택하세요. 이 화면은 기존 GTS NX 원본을 제공합니다.")
     if models is None:
         models = list_models()
@@ -62,7 +73,7 @@ def _catalog(models=None):
     if drawing:
         codes = set(re.findall(r"(?<!\d)\d{1,3}km\d{3}(?!\d)", drawing["name"].lower()))
         preferred_station = next(iter(codes)) if len(codes) == 1 else None
-        st.caption(f'업로드 도면 {drawing["name"]} · 아래 파일은 보관 시점의 원본입니다. 하중표를 적용할 단면과 K₀를 확인하세요.')
+        st.caption(f'업로드 도면 {drawing["name"]} · 보관된 원본의 단면과 K₀를 확인하세요.')
     default_station = stations.index(preferred_station) if preferred_station in stations else (None if drawing else 0)
     station = st.selectbox("단면", stations, index=default_station, placeholder="대상 보관 단면 선택",
                            key="archive_station_" + (drawing["sha256"] if drawing else "default"))
@@ -88,10 +99,6 @@ def _catalog(models=None):
             case_idx = st.selectbox("해석 케이스", range(len(cases)),
                                     format_func=lambda i: cases[i]["analysis"], key=model["id"])
         analysis = cases[case_idx]
-        if "mec" in analysis["artifacts"]:
-            st.session_state["catalog_load_case"] = {
-                "id": analysis["id"], "filename": analysis["artifacts"]["mec"]["filename"],
-                "case_label": model["case_label"]}
         status = {"completed": "완료 확인", "failed": "실패", "unconfirmed": "완료 미확인"}
         st.caption(f'{analysis["analysis"]} · {status.get(analysis["run_status"], "완료 미확인")}')
     left, right = st.columns(2)
@@ -123,7 +130,7 @@ def _job_files(client, job, status):
     finished = status.get("status") in ("finished", "succeeded", "completed")
     model_only = not finished or job["operation"] == "save_gts"
     confirmed = not job.get("loads_hash") or (
-        status.get("applied_building_loads_sha256") == job["loads_hash"]
+        status.get("applied_" + job.get("load_field", "building_loads") + "_sha256") == job["loads_hash"]
         and status.get("input_sha256") == job["hash"])
     kinds = (("gts", "mec", "out") if model_only else tuple(_FILE_LABELS)) if confirmed else ("mec", "out")
     if st.button("작업 파일 가져오기"):
@@ -167,7 +174,7 @@ def _job_files(client, job, status):
         st.caption("작업 모델을 GTS NX에서 열어 시공단계 해석을 실행할 수 있습니다.")
 
 
-def _bridge(client, authenticated):
+def _bridge(client, authenticated, analysis_type):
     st.caption("라이선스가 있는 PC의 작업 서버가 모델 저장 또는 해석을 수행합니다.")
     if st.button("연결 상태 확인"):
         st.session_state.pop("native_health", None)
@@ -198,7 +205,8 @@ def _bridge(client, authenticated):
         source = sources[0]
     else:
         source = st.radio("작업 입력", sources, horizontal=True, key="native_job_input")
-    data = name = operation = building_plan = None
+    data = name = operation = load_plan = None
+    load_field = "building_loads"
     ready = False
     if source == "업로드한 단면 DWG":
         name, data = drawing["name"], drawing["data"]
@@ -214,13 +222,14 @@ def _bridge(client, authenticated):
             ready = False
             st.caption("도면과 지표하중 입력을 확인한 뒤 제출할 수 있습니다.")
         elif plan["payload"]["loads"]:
-            building_plan = plan
-            if plan["payload"]["schema"] != "gts-building-surcharge-v1":
+            load_plan = plan
+            capability = "building_surface_pressures_v1"
+            if plan["payload"]["schema"] == "gts-surface-surcharge-v2":
+                load_field = "surface_loads"
+                capability = "surface_pressures_v2"
+            if capabilities.get(capability) is not True:
                 ready = False
-                st.caption("도로 교통하중은 아래 GTS NX 지표하중표를 만들어 적용하세요.")
-            elif capabilities.get("building_surface_pressures_v1") is not True:
-                ready = False
-                st.caption("현재 서버에서 건물 하중 전송을 지원하지 않습니다. 아래에서 GTS NX용 하중표를 만들 수 있습니다.")
+                st.caption("작업 서버가 선택한 지표하중의 전송을 지원해야 이 도면을 제출할 수 있습니다.")
     elif source == "웹앱에서 생성한 모델":
         handoff = st.session_state.get("native_model_handoff")
         if handoff:
@@ -230,7 +239,7 @@ def _bridge(client, authenticated):
             options = options if isinstance(options, list) else []
             if "analyze" in options and "save_gts" in options:
                 operation = st.radio("작업 종류", ["analyze", "save_gts"],
-                                     format_func=lambda op: "시공단계 해석" if op == "analyze" else "GTS 모델 저장",
+                                     format_func=lambda op: "해석 실행" if op == "analyze" else "GTS 모델 저장",
                                      horizontal=True)
             else:
                 operation = next((op for op in ("analyze", "save_gts") if op in options), None)
@@ -260,20 +269,27 @@ def _bridge(client, authenticated):
             if suffix == "gts" and suffix not in types:
                 st.caption("이 작업 서버에서 GTS 모델 직접 실행을 확인하지 못했습니다. 입력 모델은 GTS NX에서 열 수 있습니다.")
     digest = hashlib.sha256(data).hexdigest() if data is not None else None
-    loads_digest = building_plan["sha256"] if building_plan else None
-    identity = (client.url, source, name, digest, operation, loads_digest)
+    loads_digest = load_plan["sha256"] if load_plan else None
+    run_type = analysis_type if operation != "save_gts" else None
+    supported = capabilities.get("analysis_types", [])
+    if run_type and not (isinstance(supported, list) and run_type in supported):
+        ready = False
+        if connected:
+            st.caption(f'작업 서버에서 {_ANALYSIS_LABELS[run_type]} 지원을 확인할 수 없습니다.')
+    identity = (client.url, source, name, digest, operation, loads_digest, analysis_type)
     if st.button("GTS 작업 제출", type="primary", disabled=not (data and ready)):
-        answer = _response(client.submit(name, data, operation, building_plan) if building_plan
-                           else client.submit(name, data, operation))
+        answer = _response(client.submit(name, data, operation, load_plan, analysis_type=run_type))
         job_id = answer.get("id")
         if not isinstance(job_id, str) or not re.fullmatch(r"[\w-][\w.-]{0,159}", job_id):
             raise ValueError("작업 서버에서 유효한 작업 번호를 받지 못했습니다.")
         if answer.get("sha256", digest) != digest:
             raise ValueError("작업 서버가 확인한 입력이 제출한 파일과 다릅니다.")
-        if loads_digest and answer.get("building_loads_sha256") != loads_digest:
-            raise ValueError("서버가 접수한 건물 하중이 입력값과 일치하는지 확인할 수 없습니다.")
+        if run_type and answer.get("analysis_type") != run_type:
+            raise ValueError("작업 서버가 선택한 해석 유형을 접수했는지 확인할 수 없습니다.")
+        if loads_digest and answer.get(load_field + "_sha256") != loads_digest:
+            raise ValueError("서버가 접수한 지표하중과 도면 입력값이 일치하는지 확인할 수 없습니다.")
         st.session_state["native_job"] = {"id": job_id, "hash": digest, "source": identity,
-                                          "operation": operation, "loads_hash": loads_digest}
+                                          "operation": operation, "loads_hash": loads_digest, "load_field": load_field}
         st.session_state.pop("native_job_status", None)
         st.session_state.pop("native_job_files", None)
         st.success("작업 서버에 제출했습니다.")
@@ -288,6 +304,8 @@ def _bridge(client, authenticated):
         status = _response(client.status(job["id"]))
         if status.get("id") != job["id"] or status.get("input_sha256", digest) != digest:
             raise ValueError("상태 응답의 작업 번호 또는 입력이 일치하지 않습니다.")
+        if run_type and status.get("analysis_type") != run_type:
+            raise ValueError("작업 서버의 해석 유형이 현재 선택과 일치하는지 확인할 수 없습니다.")
         st.session_state["native_job_status"] = status
     status = st.session_state.get("native_job_status")
     if status and status.get("id") == job["id"]:
@@ -296,16 +314,15 @@ def _bridge(client, authenticated):
             with st.expander("작업 로그"):
                 st.code(status["log"])
         if job.get("loads_hash"):
-            if status.get("applied_building_loads_sha256") != job["loads_hash"] or status.get("input_sha256") != job["hash"]:
-                st.warning("GTS 서버가 이 도면의 건물 하중 적용을 확인하기 전에는 해석 입력·출력 기록만 받을 수 있습니다.")
+            if status.get("applied_" + load_field + "_sha256") != job["loads_hash"] or status.get("input_sha256") != job["hash"]:
+                st.warning("GTS 서버의 지표하중 적용 확인을 기다리고 있습니다.")
             else:
-                st.success("GTS 작업 서버가 제출한 건물 하중의 모델 적용을 확인했습니다.")
+                st.success("GTS 작업 서버가 제출한 지표하중의 모델 적용을 확인했습니다.")
         if status.get("status") in ("finished", "succeeded", "completed", "model_ready", "failed", "cancelled") or status.get("model_ready"):
             _job_files(client, job, status)
 
 
-def render(client, authenticated, bridge_configured=False):
-    st.session_state.pop("catalog_load_case", None)
+def render(client, authenticated, analysis_type, bridge_configured=False):
     try:
         models = list_models()
         if models:
@@ -313,7 +330,9 @@ def render(client, authenticated, bridge_configured=False):
                 _catalog(models)
         if authenticated or bridge_configured:
             st.subheader("GTS 작업 서버")
-            _bridge(client, authenticated)
+            _bridge(client, authenticated, analysis_type)
+        elif st.session_state.get("section_drawing"):
+            st.caption("이 웹앱에서 GTS NX 해석을 실행하려면 라이선스가 있는 작업 서버를 연결해야 합니다.")
     except requests.RequestException:
         st.error("GTS 작업 서버에 접속할 수 없습니다. 서버 주소와 실행 상태를 확인하세요.")
     except (ValueError, OSError) as exc:

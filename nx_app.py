@@ -521,14 +521,17 @@ class GTSClient:
             raise ValueError(f'로컬 에이전트: {response.status_code} {detail}')
         return response
     def health(self): return self.request('GET','/health').json()
-    def submit(self, name, data, operation=None, building_plan=None):
+    def submit(self, name, data, operation=None, building_plan=None, *, analysis_type=None):
         payload = {'filename': name, 'input_base64': base64.b64encode(data).decode('ascii'),
                    'sha256': hashlib.sha256(data).hexdigest()}
         if operation:
             payload.update(operation=operation, input_format='geonx-model-v1')
+        if analysis_type is not None:
+            payload['analysis_type'] = analysis_type
         if building_plan:
-            payload['building_loads'] = building_plan['payload']
-            payload['building_loads_sha256'] = building_plan['sha256']
+            field = 'surface_loads' if building_plan['payload']['schema'] == 'gts-surface-surcharge-v2' else 'building_loads'
+            payload[field] = building_plan['payload']
+            payload[field + '_sha256'] = building_plan['sha256']
         return self.request('POST', '/jobs', json=payload).json()
 
     def status(self, job_id):
@@ -560,21 +563,22 @@ def _secret(name,default=''):
     except (FileNotFoundError,st.errors.StreamlitSecretNotFoundError): return default
 
 def app():
-    from drawing_workspace import render_drawing, render_load_transfer
+    from drawing_workspace import render_drawing
+    from native_workspace import render_analysis_choice
 
     st.set_page_config(page_title='GTS 모델·결과', layout='wide')
     st.title('GTS 모델·결과')
+    analysis_type = render_analysis_choice()
     render_drawing()
-    gts_page()
-    render_load_transfer()
+    gts_page(analysis_type)
 
-def gts_page():
+def gts_page(analysis_type):
     from native_workspace import render
     url = _secret('NX_AGENT_URL')
     token = _secret('NX_AGENT_TOKEN')
     client = GTSClient(url or 'http://127.0.0.1:8765', token)
     try:
-        render(client, bool(token), bridge_configured=bool(url))
+        render(client, bool(token), analysis_type, bridge_configured=bool(url))
     finally:
         client.session.close()
 
