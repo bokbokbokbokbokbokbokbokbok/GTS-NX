@@ -2,8 +2,6 @@
 
 const byId = id => document.getElementById(id);
 const canvas = byId("cad-surface");
-const roadButton = byId("road-mode");
-const soilButton = byId("soil-mode");
 const sectionPickType = byId("section-pick-type");
 const ctx = canvas.getContext("2d");
 const layerColors = ["#395867", "#698187", "#53779a", "#658876", "#928267", "#8b758a"];
@@ -315,8 +313,6 @@ function status(message) {
   }
   byId("pick-status").textContent=message || guide;
   byId("cancel-road").hidden=!firstMarker;
-  roadButton.setAttribute("aria-pressed",String(roadMode));
-  soilButton.setAttribute("aria-pressed",String(soilMode));
   for (const [key,button] of Object.entries(waterButtons)) button.setAttribute("aria-pressed",String(key===waterMode));
 }
 
@@ -324,6 +320,7 @@ function clearRoadMode(message) {
   roadMode=false; firstMarker=null; hoverLine=null; lastClick=null;
   soilMode=false; hoverSoil=null;
   soilChoice=null; sectionPickType.value="building";
+  renderSoilSettings(true);
   waterMode=null; waterHover=null; waterOutline=null;
   status(message); schedule();
 }
@@ -470,8 +467,8 @@ function setSoil(props) {
     groups.get(option.category).append(new Option(option.name,option.id));
   }
   if (soilChoice && !soil?.options?.some(option=>option.id===soilChoice)) clearRoadMode();
-  sectionPickType.replaceChildren(new Option("건물","building"),...groups.values());
-  sectionPickType.value=soilChoice || "building";
+  sectionPickType.replaceChildren(new Option("건물","building"),new Option("도로 선","road"),...groups.values());
+  sectionPickType.value=soilChoice || (roadMode ? "road" : "building");
   sectionPickType.disabled=blocked;
   soilRegions=[];
   for (const item of soil?.regions || []) {
@@ -490,11 +487,10 @@ function setSoil(props) {
     soilRegions.push({id:item.id,rings,path,left,right,bottom,top,area,label});
   }
   soilRegions.sort((a,b)=>a.area-b.area);
-  soilButton.hidden=!soil;
-  soilButton.disabled=blocked || !soil?.active_name || !soilRegions.length;
   if (!soil || !activeSoil().name || !soilRegions.length) {
     if (soilMode) clearRoadMode();
   } else if (soilMode && changed) status();
+  renderSoilSettings(false);
 }
 
 function soilColor(color) {
@@ -873,8 +869,15 @@ function pickAt(x,y,time) {
     if (!hoverSoil || !material.name) return;
     const removing=material.name==="배정 해제";
     if (removing && !soil.assignments?.[hoverSoil]) return;
+    const hydraulic = soil.coupled && !removing ? {
+      saturated_weight:readOptionalNumber("soil-saturated"), ky:readOptionalNumber("soil-ky")
+    } : undefined;
+    if (hydraulic && (hydraulic.saturated_weight === null || Object.values(hydraulic).some(v=>v!==null && !(v>0 && Number.isFinite(v))))) {
+      status("포화단위중량과 입력한 수직 투수계수는 양수여야 합니다.");
+      return;
+    }
     emitPick({kind:"soil_region",id:hoverSoil,soil_scope_id:soil.scope_id,material_name:material.name,
-              ...(material.id ? {material_id:material.id} : {})});
+              material_id:material.id,pipe:byId("pipe-variant").value,stage:byId("pipe-stage").value,hydraulic});
     status(removing ? "지층 배정 해제를 요청했습니다. 다른 지층도 클릭할 수 있습니다."
                     : "‘"+material.name+"’ 배정을 요청했습니다. 다른 지층도 클릭할 수 있습니다.");
   } else if (waterMode) {
@@ -972,10 +975,52 @@ canvas.addEventListener("keydown",e=>{
 document.addEventListener("keydown", e=>{
   if (e.key==="Escape" && (roadMode || waterMode || soilMode)) { e.preventDefault(); clearRoadMode(); }
 });
+const pipeChoices=[["small-2","소구경 · 2열"],["small-3","소구경 · 3열"],
+                   ["large-2","대구경 · 2열"],["large-3","대구경 · 3열"]];
+let soilSettingsKey="";
+function readOptionalNumber(id) {
+  const input=byId(id);
+  if (input.validity.badInput) return NaN;
+  return input.value==="" ? null : input.valueAsNumber;
+}
+function renderSoilSettings(reset) {
+  const material=activeSoil();
+  const show=soilMode && material.id && material.id!=="unassign";
+  byId("soil-settings").hidden=!show;
+  byId("soil-properties").hidden=!show;
+  if (!show) {soilSettingsKey="";return;}
+  const pipe=byId("pipe-variant");
+  const key=material.id+":"+Boolean(soil.coupled);
+  if (reset || key!==soilSettingsKey) {
+    pipe.value="";
+    byId("pipe-stage").value="";
+    byId("soil-saturated").value=material.saturated_weight ?? "";
+    byId("soil-ky").value=material.isotropic ? "" : material.ky ?? "";
+    soilSettingsKey=key;
+  }
+  const value=pipe.value;
+  pipe.replaceChildren(new Option("무보강",""),...pipeChoices.filter(([id])=>material.variants[id])
+                       .map(([id,label])=>new Option(label,id)));
+  pipe.value=material.variants[value] ? value : "";
+  byId("pipe-stage-label").hidden=!pipe.value;
+  for(const label of document.querySelectorAll(".hydraulic")) label.hidden=!soil.coupled;
+  const variant=material.variants[pipe.value];
+  const base="변형계수 "+numberFormat.format(material.young_modulus_mpa)+" MPa · 점착력 "+numberFormat.format(material.cohesion_kpa)+" kPa";
+  byId("soil-properties").value=variant ? "원지반 "+base+" → 보강 후 변형계수 "+
+    numberFormat.format(variant.young_modulus_mpa)+" MPa · 점착력 "+numberFormat.format(variant.cohesion_kpa)+" kPa" : base;
+}
+byId("pipe-variant").onchange=()=>renderSoilSettings(false);
 sectionPickType.onchange=()=>{
   const choice=sectionPickType.value;
   clearRoadMode();
   if (choice==="building") return;
+  if (choice==="road") {
+    roadMode=true;
+    sectionPickType.value=choice;
+    hover=null;hoverRoad=null;
+    status();schedule();
+    return;
+  }
   if (!soilRegions.length) {
     status("도면에서 닫힌 지층 영역을 찾지 못했습니다.");
     return;
@@ -984,16 +1029,7 @@ sectionPickType.onchange=()=>{
   sectionPickType.value=choice;
   soilMode=true;
   hover=null; hoverRoad=null;
-  status(); schedule();
-};
-soilButton.onclick=()=>{
-  const next=!soilMode;
-  clearRoadMode(); soilMode=next; hover=null; hoverRoad=null;
-  if (next && soil?.options?.some(option=>option.id===soil.active_id)) {
-    soilChoice=soil.active_id;
-    sectionPickType.value=soilChoice;
-  }
-  writeHoverName(null); status(); canvas.focus({preventScroll:true});
+  renderSoilSettings(true);status();schedule();
 };
 for (const [kind,button] of Object.entries(waterButtons)) {
   button.onclick=()=>{
@@ -1002,19 +1038,46 @@ for (const [kind,button] of Object.entries(waterButtons)) {
     writeHoverName(null);status();canvas.focus({preventScroll:true});
   };
 }
-roadButton.onclick=()=>{
-  const next=!roadMode;
-  clearRoadMode(); roadMode=next; status();
-  hover=null; hoverRoad=null; writeHoverName(null);
-  canvas.style.cursor="grab";
-  canvas.focus({preventScroll:true});
-};
+
 byId("cancel-road").onclick=()=>{ clearRoadMode(); canvas.focus({preventScroll:true}); };
 byId("zoom-in").onclick=()=>zoom(1.5);
 byId("zoom-out").onclick=()=>zoom(1/1.5);
 byId("fit").onclick=fit;
 byId("choose").onclick=()=>choose(byId("candidate").value);
 
+let renderedLoads="";
+function renderLoadEditor() {
+  const items=[...Array.from(bySelected.values(),item=>["building",item]),
+               ...Array.from(roads.values(),item=>["road",item])];
+  const panel=byId("loads-panel");
+  panel.hidden=!items.length;
+  const signature=JSON.stringify(items.map(([kind,item])=>[kind,item.id,item.number,item.pressure_kpa]));
+  if (signature===renderedLoads) return;
+  renderedLoads=signature;
+  const rows=items.map(([kind,item])=>{
+    const row=document.createElement("form");
+    row.className="load-row";
+    const label=document.createElement("label");
+    label.textContent=item.number+"번 "+(kind==="road"?"도로 교통하중":"건물 하중")+" (kPa)";
+    const input=document.createElement("input");
+    input.id="load-"+kind+"-"+item.number;label.htmlFor=input.id;
+    input.type="number";input.min="0";input.step="any";input.required=true;
+    input.value=item.pressure_kpa ?? "";
+    const save=document.createElement("button");save.type="submit";save.textContent="적용";
+    const remove=document.createElement("button");remove.type="button";remove.textContent="제외";
+    remove.setAttribute("aria-label",label.textContent+" 제외");
+    row.onsubmit=e=>{
+      e.preventDefault();
+      if (!blocked && input.reportValidity() && Number.isFinite(input.valueAsNumber))
+        emitPick({kind:"load_pressure",object_type:kind,id:item.id,pressure_kpa:input.valueAsNumber});
+    };
+    remove.onclick=()=>{if(!blocked)emitPick({kind:"load_remove",object_type:kind,id:item.id});};
+    row.append(label,input,save,remove);
+    return row;
+  });
+  byId("load-editor").replaceChildren(...rows);
+  if (rows.length) panel.open=true;
+}
 function listChoices() {
   if (!byId("keyboard").open) return;
   const list=byId("candidate"), remembered=list.value;
@@ -1069,13 +1132,10 @@ window.addEventListener("message",event=>{
   blocked=Boolean(event.data.disabled);
   setWater(args.water);
   setSoil(args.soil);
-  roadButton.hidden=!args.road_line_picker || !Array.isArray(args.roads);
-  roadButton.disabled=blocked;
-  if (roadButton.hidden && roadMode) clearRoadMode();
   if (!byTarget.has(hover) && !bySelected.has(hover)) hover=null;
   if (!roads.has(hoverRoad)) hoverRoad=null;
   writeHoverName(hover,hoverRoad);
-  listChoices(); schedule(); setHeight();
+  listChoices(); renderLoadEditor(); schedule(); setHeight();
 });
 new ResizeObserver(resize).observe(canvas);
 new ResizeObserver(setHeight).observe(document.body);
