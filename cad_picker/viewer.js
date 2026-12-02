@@ -28,13 +28,11 @@ let fitted = true;
 let labelBoxes = [];
 let history = [];
 let lastHeight = 0;
-let spanMode = null;
-let startPoint = null;
-let spanPreview = null;
+let roadMode = false;
+let firstMarker = null;
+let hoverLine = null;
 let lastClick = null;
-let vertices = null;
-let cellSize = 1;
-const gridSide = 162;
+let lineIndex = null;
 let overviewGroups = [];
 const overviewCanvas = document.createElement("canvas");
 let overviewCamera = null;
@@ -91,19 +89,30 @@ function addPath(path, points, closed=false) {
   if (closed) path.closePath();
 }
 
-function indexVertices(extent,xy) {
+function startLineIndex(extent,xy,pathCount) {
   bounds=extent;
-  // One-based indices keep empty cells at zero. Large drawings reuse their packed XY buffer.
-  vertices={xy,heads:new Uint32Array(gridSide*gridSide),next:new Uint32Array(xy.byteLength/16)};
-  cellSize=Math.max(bounds[2]-bounds[0],bounds[3]-bounds[1],1e-10)/160;
+  const n=xy.byteLength/16, span=Math.max(extent[2]-extent[0],extent[3]-extent[1]) || 1;
+  const levels=[];
+  for (let side=1; side<=256; side*=2) {
+    levels.push({side,cell:span/side,heads:new Uint32Array(side*side),used:false});
+  }
+  lineIndex={xy,levels,starts:new Uint32Array(pathCount),owner:new Uint32Array(n),
+             end:new Uint32Array(n),next:new Uint32Array(n)};
 }
 
-function rememberVertex(index,x,y) {
-  const col=Math.max(0,Math.min(gridSide-1,Math.floor((x-bounds[0])/cellSize)));
-  const row=Math.max(0,Math.min(gridSide-1,Math.floor((y-bounds[1])/cellSize)));
-  const cell=row*gridSide+col;
-  vertices.next[index]=vertices.heads[cell];
-  vertices.heads[cell]=index+1;
+function indexLine(path,start,end) {
+  const {xy,levels}=lineIndex;
+  const x1=xy.getFloat64(start*16,true), y1=xy.getFloat64(start*16+8,true);
+  const dx=xy.getFloat64(end*16,true)-x1, dy=xy.getFloat64(end*16+8,true)-y1;
+  const span=Math.max(Math.abs(dx),Math.abs(dy));
+  if (!span) return;
+  // At this level a line spans at most one cell width. Its midpoint indexes it once.
+  const level=levels[Math.min(levels.length-1,Math.max(0,Math.floor(Math.log2(levels[0].cell/span))))];
+  const col=Math.max(0,Math.min(level.side-1,Math.floor(((x1-bounds[0])+dx/2)/level.cell)));
+  const row=Math.max(0,Math.min(level.side-1,Math.floor(((y1-bounds[1])+dy/2)/level.cell)));
+  const bucket=row*level.side+col;
+  lineIndex.owner[start]=path; lineIndex.end[start]=end;
+  lineIndex.next[start]=level.heads[bucket]; level.heads[bucket]=start+1; level.used=true;
 }
 
 function buildLayers(geometry,extent) {
@@ -116,15 +125,20 @@ function buildLayers(geometry,extent) {
     }
   }
   const xy=new DataView(new ArrayBuffer(pointCount*16));
-  indexVertices(extent || (Number.isFinite(xmin) ? [xmin,ymin,xmax,ymax] : [0,0,1,1]),xy);
+  startLineIndex(extent || (Number.isFinite(xmin) ? [xmin,ymin,xmax,ymax] : [0,0,1,1]),xy,geometry.length);
   const grouped = new Map();
   let index=0;
-  for (const item of geometry) {
+  for (const [path,item] of geometry.entries()) {
     if (!grouped.has(item.layer)) grouped.set(item.layer,new Path2D());
     addPath(grouped.get(item.layer),item.points,item.closed);
+    const start=index;
+    lineIndex.starts[path]=start;
     for (const [x,y] of item.points) {
       xy.setFloat64(index*16,x,true); xy.setFloat64(index*16+8,y,true);
-      rememberVertex(index++,x,y);
+      index++;
+    }
+    for (const leg of item.road_legs || []) {
+      if (Number.isInteger(leg) && leg>=0 && start+leg+1<index) indexLine(path,start+leg,start+leg+1);
     }
   }
   layers = Array.from(grouped.values());
@@ -147,7 +161,9 @@ function buildOverview(overview,extent) {
     }
     extent=Number.isFinite(xmin) ? [xmin,ymin,xmax,ymax] : [0,0,1,1];
   }
-  indexVertices(extent,xy);
+  const mask=overview.road_legs ? unpackBase64(overview.road_legs) : null;
+  if (mask && mask.byteLength!==Math.ceil(xy.byteLength/128)) throw new Error("Invalid CAD leg mask");
+  startLineIndex(extent,xy,headers.byteLength/8);
   const [ox,oy]=bounds, tileWidth=(bounds[2]-ox)/16 || 1, tileHeight=(bounds[3]-oy)/16 || 1;
   const grouped=new Map();
   let off=0;
@@ -155,6 +171,8 @@ function buildOverview(overview,extent) {
     const layer=headers.getUint32(header,true), meta=headers.getUint32(header+4,true);
     const count=meta & 0x7fffffff, end=off+count*16;
     if (end>xy.byteLength || layer>=overview.layers.length) throw new Error("Invalid CAD overview path");
+    const path=header/8;
+    lineIndex.starts[path]=off/16;
     if (!count) continue;
     let left=Infinity, bottom=Infinity, right=-Infinity, top=-Infinity;
     for (let p=off; p<end; p+=16) {
@@ -176,7 +194,8 @@ function buildOverview(overview,extent) {
     for (let p=off; p<end; p+=16) {
       const x=xy.getFloat64(p,true), y=xy.getFloat64(p+8,true);
       if (p===off) group.path.moveTo(x-ox,y-oy); else group.path.lineTo(x-ox,y-oy);
-      rememberVertex(p/16,x,y);
+      const start=p/16;
+      if (mask && p+16<end && (mask.getUint8(start>>>3) & (1<<(start&7)))) indexLine(path,start,start+1);
     }
     if (meta>>>31) group.path.closePath();
     off=end;
@@ -204,54 +223,60 @@ function drawOverview() {
   ctx.drawImage(overviewCanvas,0,0,width,height);
 }
 
-function endpoint(px,py,confirm=false) {
-  const [x,y]=world(px,py);
-  const tol=6/camera.scale;
-  const xlo=Math.max(0,Math.floor((x-tol-bounds[0])/cellSize));
-  const ylo=Math.max(0,Math.floor((y-tol-bounds[1])/cellSize));
-  const xhi=Math.min(161,Math.floor((x+tol-bounds[0])/cellSize));
-  const yhi=Math.min(161,Math.floor((y+tol-bounds[1])/cellSize));
-  let nearest=null, best=tol*tol, visited=0;
-  if (vertices && (confirm || (xhi-xlo+1)*(yhi-ylo+1)<=256)) {
-    for (let i=xlo; i<=xhi; i++) {
-      for (let j=ylo; j<=yhi; j++) {
-        for (let link=vertices.heads[j*gridSide+i]; link; link=vertices.next[link-1]) {
-          // Bound pointer-move work at sheet scale. A deliberate click checks all nearby vertices.
-          if (!confirm && ++visited>3000) return insideDrawing(x,y) ? {x,y} : null;
-          const off=(link-1)*16;
-          const vx=vertices.xy.getFloat64(off,true), vy=vertices.xy.getFloat64(off+8,true);
-          const distance=(vx-x)**2+(vy-y)**2;
-          if (distance<best) { best=distance; nearest={x:vx,y:vy,snapped:true}; }
-          if (distance===0) return nearest;
+function nearestLine(px,py) {
+  if (!lineIndex) return null;
+  const [x,y]=world(px,py), tolerance=6/camera.scale;
+  const {xy,levels,owner,starts,end,next}=lineIndex;
+  let best=tolerance*tolerance, winner=-1;
+  for (const level of levels) {
+    if (!level.used) continue;
+    // A segment can reach half its cell size from its indexed midpoint on either axis.
+    const pad=tolerance+level.cell/2;
+    const col0=Math.max(0,Math.floor((x-bounds[0]-pad)/level.cell));
+    const row0=Math.max(0,Math.floor((y-bounds[1]-pad)/level.cell));
+    const col1=Math.min(level.side-1,Math.floor((x-bounds[0]+pad)/level.cell));
+    const row1=Math.min(level.side-1,Math.floor((y-bounds[1]+pad)/level.cell));
+    for (let row=row0; row<=row1; ++row) {
+      for (let col=col0; col<=col1; ++col) {
+        for (let link=level.heads[row*level.side+col]; link; link=next[link-1]) {
+          const i=link-1, a=i*16, b=end[i]*16;
+          const ax=xy.getFloat64(a,true), ay=xy.getFloat64(a+8,true);
+          const bx=xy.getFloat64(b,true), by=xy.getFloat64(b+8,true);
+          const dx=bx-ax, dy=by-ay;
+          const t=Math.min(1,Math.max(0,((x-ax)*dx+(y-ay)*dy)/(dx*dx+dy*dy)));
+          const d=((x-ax)-t*dx)**2+((y-ay)-t*dy)**2;
+          if (d<best || (d===best && (winner<0 || i<winner))) { best=d; winner=i; }
         }
       }
     }
   }
-  return nearest || (insideDrawing(x,y) ? {x,y} : null);
+  if (winner<0) return null;
+  const path=owner[winner], a=winner*16, b=end[winner]*16;
+  return {id:path+":"+(winner-starts[path]),x1:xy.getFloat64(a,true),y1:xy.getFloat64(a+8,true),
+          x2:xy.getFloat64(b,true),y2:xy.getFloat64(b+8,true)};
 }
 
-function insideDrawing(x,y) {
-  return x>=bounds[0] && x<=bounds[2] && y>=bounds[1] && y<=bounds[3];
+function isMarker(line) {
+  const dy=Math.abs(line.y2-line.y1);
+  return dy>0 && Math.abs(line.x2-line.x1)<=dy*1e-8;
+}
+
+function markerX(line) {
+  return line.x1+(line.x2-line.x1)/2;
 }
 
 function status(message) {
-  const road=spanMode==="road";
-  const guide=road ? (startPoint ? "도로의 첫 끝점을 찍었습니다. 도로의 반대쪽 끝을 클릭하세요."
-                                : "교통하중을 적용할 도로의 한쪽 끝을 클릭하세요.")
-         : (startPoint
-    ? "첫 끝점을 찍었습니다. 반대쪽 끝을 클릭하세요."
-    : spanMode ? "건물의 한쪽 끝을 클릭하세요."
-                : "건물 안을 클릭하세요. 선이 끊긴 건물은 양 끝을 찍으세요.");
+  let guide="건물 안을 클릭해 선택하세요.";
+  if (roadMode) guide=firstMarker ? "첫 경계선을 선택했습니다. 도로 반대편의 수직 경계선을 클릭하세요."
+                                 : "도로선을 클릭하세요. 수직 경계선으로 표시된 도로는 양쪽 선을 하나씩 클릭하세요.";
   byId("pick-status").textContent=message || guide;
-  byId("cancel-span").hidden=!startPoint;
-  byId("span-mode").setAttribute("aria-pressed",String(spanMode==="building"));
-  roadButton?.setAttribute("aria-pressed",String(road));
+  byId("cancel-road").hidden=!firstMarker;
+  roadButton.setAttribute("aria-pressed",String(roadMode));
 }
 
-function cancelSpan(message) {
-  startPoint=null; spanPreview=null; lastClick=null;
-  status(message);
-  schedule();
+function clearRoadMode(message) {
+  roadMode=false; firstMarker=null; hoverLine=null; lastClick=null;
+  status(message); schedule();
 }
 
 function signedArea(ring) {
@@ -358,6 +383,7 @@ function drawRoad(item) {
   const y=item.y_max ?? bounds[3];
   const [left,base]=screen(item.x_min,y), [right]=screen(item.x_max,y);
   const focused=item.id===activeRoad || item.id===hoverRoad;
+  for (const s of item.segments || []) drawRoadLine(s,focused ? "#253b82" : "#48649d",focused ? 3 : 2);
   ctx.save();
   ctx.fillStyle=focused ? "rgba(55,87,179,.24)" : "rgba(55,87,179,.13)";
   ctx.fillRect(left,base-3,right-left,6);
@@ -369,25 +395,10 @@ function drawRoad(item) {
   drawBadge(item,(left+right)/2,base,focused,true);
 }
 
-function drawSpanPreview() {
-  if (!startPoint && !spanPreview?.snapped) return;
-  ctx.save();
-  const road=spanMode==="road";
-  ctx.strokeStyle=road ? "#334f99" : "#a24810"; ctx.fillStyle="#fafcfd"; ctx.lineWidth=2;
-  const mark = (point) => {
-    const [x,y]=screen(point.x,point.y);
-    ctx.beginPath(); ctx.arc(x,y,4.5,0,Math.PI*2); ctx.fill(); ctx.stroke();
-  };
-  if (startPoint && spanPreview) {
-    const [ax,ay]=screen(startPoint.x,startPoint.y);
-    const [bx,by]=screen(spanPreview.x,spanPreview.y);
-    ctx.fillStyle=road ? "rgba(58,95,185,.12)" : "rgba(218,140,57,.11)";
-    ctx.fillRect(Math.min(ax,bx),0,Math.abs(bx-ax),height);
-    ctx.beginPath(); ctx.setLineDash([6,4]); ctx.moveTo(ax,ay); ctx.lineTo(bx,by); ctx.stroke();
-    ctx.setLineDash([]); ctx.fillStyle="#fafcfd";
-  }
-  if (startPoint) mark(startPoint);
-  if (spanPreview) mark(spanPreview);
+function drawRoadLine(line,color,weight) {
+  const [ax,ay]=screen(line.x1,line.y1), [bx,by]=screen(line.x2,line.y2);
+  ctx.save(); ctx.lineCap="round"; ctx.strokeStyle=color; ctx.lineWidth=weight;
+  ctx.beginPath(); ctx.moveTo(ax,ay); ctx.lineTo(bx,by); ctx.stroke();
   ctx.restore();
 }
 
@@ -433,7 +444,8 @@ function draw() {
     drawBadge(item,p[0],p[1],item.id===active);
   }
   for (const item of roads.values()) drawRoad(item);
-  drawSpanPreview();
+  if (firstMarker) drawRoadLine(firstMarker,"#213987",4);
+  if (hoverLine && hoverLine.id!==firstMarker?.id) drawRoadLine(hoverLine,"#3078c2",4);
   updateViewport();
 }
 
@@ -502,30 +514,29 @@ function writeHoverName(id, roadId=null) {
 }
 
 function updateHover(x,y) {
-  let id=null,roadId=null;
-  if (!spanMode && !startPoint) {
+  let id=null,roadId=null,line=null;
+  if (roadMode) line=nearestLine(x,y);
+  else {
     const badge=hitBadge(x,y);
     if (badge?.road) roadId=badge.id;
     else id=badge ? badge.id : hit(x,y);
     if (id==null && roadId==null) {
       const [wx,wy]=world(x,y), reach=4/camera.scale;
       for (const item of roads.values()) {
-        if (wx>=item.x_min-reach && wx<=item.x_max+reach && Math.abs(wy-(item.y_max ?? bounds[3]))<=reach) {
-          roadId=item.id; break;
-        }
+        const onRuler=wx>=item.x_min-reach && wx<=item.x_max+reach && Math.abs(wy-(item.y_max ?? bounds[3]))<=reach;
+        const onSource=item.segments?.some(s=>distanceSquared(wx,wy,[s.x1,s.y1],[s.x2,s.y2])<=reach*reach);
+        if (onRuler || onSource) { roadId=item.id; break; }
       }
     }
   }
-  const previous=spanPreview;
-  const found=id!=null || roadId!=null;
-  spanPreview=found ? null : endpoint(x,y);
-  const at=spanPreview ? [spanPreview.x,spanPreview.y] : world(x,y);
-  const snap=spanPreview?.snapped ? " · 꼭짓점" : "";
-  byId("coordinates").value="X "+numberFormat.format(at[0])+"   Y "+numberFormat.format(at[1])+snap;
-  canvas.style.cursor=found ? "pointer" : (spanPreview ? "crosshair" : "grab");
+  const [wx,wy]=world(x,y);
+  byId("coordinates").value="X "+numberFormat.format(wx)+"   Y "+numberFormat.format(wy);
+  canvas.style.cursor=(id!=null || roadId!=null || line) ? "pointer" : "grab";
   writeHoverName(id,roadId);
-  if (startPoint || previous?.snapped || spanPreview?.snapped || hover!==id || hoverRoad!==roadId) schedule();
-  hover=id; hoverRoad=roadId;
+  if (line) byId("hover-name").value=isMarker(line) ? "수직 경계선" : "도로 선분 · X "+
+        numberFormat.format(Math.min(line.x1,line.x2))+" ~ "+numberFormat.format(Math.max(line.x1,line.x2));
+  if (hover!==id || hoverRoad!==roadId || hoverLine?.id!==line?.id) schedule();
+  hover=id; hoverRoad=roadId; hoverLine=line;
 }
 
 function emitPick(value) {
@@ -538,8 +549,7 @@ function emitPick(value) {
 
 function choose(id,road=false) {
   if (blocked || !view || (road ? !roads.has(id) : !byTarget.has(id) && !bySelected.has(id))) return;
-  spanMode=null;
-  cancelSpan();
+  clearRoadMode();
   if (road) {
     emitPick({kind:"road_focus",id});
     byId("announcement").textContent="도로 "+roads.get(id).number+" 교통하중을 선택했습니다.";
@@ -551,38 +561,27 @@ function choose(id,road=false) {
 
 function pickAt(x,y,time) {
   if (blocked || !view) return;
-  if (lastClick && time-lastClick.time<400 && Math.hypot(x-lastClick.x,y-lastClick.y)<=4) {
-    if (lastClick.startedSpan) cancelSpan();
-    else lastClick=null;
-    return;
-  }
-  lastClick={x,y,time,startedSpan:false};
-  if (!spanMode && !startPoint && (hover!=null || hoverRoad!=null)) {
+  if (lastClick && time-lastClick.time<400 && Math.hypot(x-lastClick.x,y-lastClick.y)<=4) return;
+  if (!roadMode) {
+    if (hover==null && hoverRoad==null) return;
     choose(hoverRoad ?? hover,hoverRoad!=null);
-    lastClick={x,y,time,startedSpan:false};
-    return;
-  }
-  const p=endpoint(x,y,true);
-  const road=spanMode==="road", name=road ? "도로" : "건물";
-  if (!p) {
-    status("도면 안에서 "+name+"의 "+(startPoint ? "반대쪽 " : "한쪽 ")+"끝을 클릭하세요.");
-    return;
-  }
-  if (!startPoint) {
-    startPoint=p; spanPreview=p; lastClick.startedSpan=true; hover=null; hoverRoad=null;
+  } else if (!hoverLine) {
+    status(firstMarker ? "반대편 수직 경계선 위를 클릭하세요." : "도로에 그려진 선 위를 클릭하세요.");
+  } else if (firstMarker) {
+    if (!isMarker(hoverLine) || markerX(firstMarker)===markerX(hoverLine) || firstMarker.id===hoverLine.id) {
+      status("도로 반대편의 다른 수직 경계선을 클릭하세요.");
+    } else {
+      emitPick({kind:"road_line",segments:[firstMarker,hoverLine]});
+      clearRoadMode("두 경계선 사이를 도로로 선택했습니다. 도로 번호를 클릭하면 교통하중을 편집할 수 있습니다.");
+    }
+  } else if (isMarker(hoverLine)) {
+    firstMarker=hoverLine;
     status(); schedule();
-    return;
+  } else {
+    emitPick({kind:"road_line",segments:[hoverLine]});
+    clearRoadMode("도로선을 선택했습니다. 도로 번호를 클릭하면 교통하중을 편집할 수 있습니다.");
   }
-  if (p.x===startPoint.x) {
-    status(name+" 폭을 정할 수 있도록 다른 X 위치의 끝점을 클릭하세요.");
-    return;
-  }
-  const a=startPoint;
-  startPoint=null; spanPreview=null; spanMode=null;
-  emitPick({kind:road ? "road_span" : "span",x1:a.x,y1:a.y,x2:p.x,y2:p.y});
-  status(road ? "도로 양 끝을 지정했습니다. 도로 번호를 클릭하면 교통하중을 편집할 수 있습니다."
-              : "건물 양 끝을 지정했습니다. 다음 건물도 도면에서 선택할 수 있습니다.");
-  schedule();
+  lastClick={x,y,time};
 }
 
 canvas.addEventListener("pointerdown",e=>{
@@ -600,7 +599,7 @@ canvas.addEventListener("pointermove",e=>{
     if (Math.hypot(dx,dy)>4) drag.moved=true;
     if (drag.moved) {
       camera.x=drag.cx-dx/camera.scale; camera.y=drag.cy+dy/camera.scale;
-      hover=null; hoverRoad=null; spanPreview=null; lastClick=null; fitted=false; canvas.style.cursor="grabbing"; schedule();
+      hover=null; hoverRoad=null; hoverLine=null; lastClick=null; fitted=false; canvas.style.cursor="grabbing"; schedule();
     }
   } else if (!drag) updateHover(x,y);
 });
@@ -616,7 +615,7 @@ canvas.addEventListener("pointerup",e=>{
 canvas.addEventListener("lostpointercapture",()=>{drag=null;});
 canvas.addEventListener("pointercancel",()=>{drag=null;});
 canvas.addEventListener("pointerleave",()=>{
-  if (!drag) { hover=null; hoverRoad=null; spanPreview=null; byId("hover-name").value=""; schedule(); }
+  if (!drag) { hover=null; hoverRoad=null; hoverLine=null; byId("hover-name").value=""; schedule(); }
 });
 canvas.addEventListener("wheel",e=>{
   e.preventDefault();
@@ -641,25 +640,17 @@ canvas.addEventListener("keydown",e=>{
   } else return;
   e.preventDefault();
 });
-function cancelMode() {
-  spanMode=null;
-  cancelSpan("선택을 취소했습니다. 건물이나 도로를 다시 선택하세요.");
-}
 document.addEventListener("keydown", e=>{
-  if (e.key==="Escape" && (spanMode || startPoint)) {
-    e.preventDefault(); cancelMode();
-  }
+  if (e.key==="Escape" && roadMode) { e.preventDefault(); clearRoadMode(); }
 });
-function toggleMode(mode) {
-  spanMode=spanMode===mode ? null : mode;
-  cancelSpan();
+roadButton.onclick=()=>{
+  const next=!roadMode;
+  clearRoadMode(); roadMode=next; status();
   hover=null; hoverRoad=null; writeHoverName(null);
-  canvas.style.cursor=spanMode ? "crosshair" : "grab";
+  canvas.style.cursor="grab";
   canvas.focus({preventScroll:true});
-}
-byId("span-mode").onclick=()=>toggleMode("building");
-if (roadButton) roadButton.onclick=()=>toggleMode("road");
-byId("cancel-span").onclick=()=>{ cancelMode(); canvas.focus({preventScroll:true}); };
+};
+byId("cancel-road").onclick=()=>{ clearRoadMode(); canvas.focus({preventScroll:true}); };
 byId("zoom-in").onclick=()=>zoom(1.5);
 byId("zoom-out").onclick=()=>zoom(1/1.5);
 byId("fit").onclick=fit;
@@ -690,7 +681,7 @@ window.addEventListener("message",event=>{
   const newView=view!==args.view_id;
   if (newView) {
     view=args.view_id; history=[]; hover=null; hoverRoad=null; drag=null;
-    spanMode=null; cancelSpan();
+    clearRoadMode();
     byId("coordinates").value="CAD 좌표"; byId("hover-name").value="";
     let extent=args.bounds;
     if (extent && !Array.isArray(extent)) {
@@ -717,12 +708,9 @@ window.addEventListener("message",event=>{
   active=args.active_id;
   activeRoad=args.active_road_id;
   blocked=Boolean(event.data.disabled);
-  byId("span-mode").disabled=blocked;
-  if (roadButton) {
-    roadButton.hidden=!Array.isArray(args.roads);
-    roadButton.disabled=blocked;
-    if (roadButton.hidden && spanMode==="road") cancelMode();
-  }
+  roadButton.hidden=!args.road_line_picker || !Array.isArray(args.roads);
+  roadButton.disabled=blocked;
+  if (roadButton.hidden && roadMode) clearRoadMode();
   if (!byTarget.has(hover) && !bySelected.has(hover)) hover=null;
   if (!roads.has(hoverRoad)) hoverRoad=null;
   writeHoverName(hover,hoverRoad);

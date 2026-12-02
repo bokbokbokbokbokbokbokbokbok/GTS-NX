@@ -37,9 +37,8 @@
   <main class="frame" aria-label="단면도에서 건물과 도로 선택">
     <div class="tools">
       <div class="buttons">
-        <button id="span-mode" type="button" aria-pressed="false">건물 양 끝 찍기</button>
-        <button id="road-mode" type="button" aria-pressed="false" hidden>도로 양 끝 찍기</button>
-        <button id="cancel-span" type="button" hidden>취소</button>
+        <button id="road-mode" type="button" aria-pressed="false" hidden>도로 선 선택</button>
+        <button id="cancel-road" type="button" hidden>취소</button>
       </div>
       <div class="buttons">
         <button id="zoom-out" type="button" aria-label="축소" title="축소">−</button>
@@ -47,8 +46,8 @@
         <button id="fit" type="button" aria-label="도면 전체 보기">전체</button>
       </div>
     </div>
-    <output id="pick-status" role="status" aria-live="polite">건물 안을 클릭하세요. 선이 끊긴 건물은 양 끝을 찍으세요.</output>
-    <canvas tabindex="0" id="cad-surface" aria-label="CAD 단면도. 건물 안을 클릭하거나 건물 또는 도로의 양 끝을 지정하세요. 번호를 클릭하면 해당 하중을 편집할 수 있습니다. 끌면 이동하고 휠로 확대합니다."></canvas>
+    <output id="pick-status" role="status" aria-live="polite">건물 안을 클릭해 선택하세요.</output>
+    <canvas tabindex="0" id="cad-surface" aria-label="CAD 단면도. 건물 안을 클릭해 선택하세요. 도로는 도로 선 선택을 누른 뒤 실제 도로선을 클릭하세요. 번호를 클릭하면 하중을 편집합니다. 끌면 이동하고 휠로 확대합니다."></canvas>
     <div class="foot"><output id="coordinates">CAD 좌표</output><output id="hover-name"></output></div>
     <details id="keyboard">
       <summary>도형 목록에서 선택</summary>
@@ -56,6 +55,6 @@
     </details>
     <span id="announcement" class="sr" aria-live="polite"></span>
   </main>
-  <script src="viewer.js?v=road-1"></script>
+  <script src="viewer.js?v=road-line-1"></script>
 </body>
 </html>
