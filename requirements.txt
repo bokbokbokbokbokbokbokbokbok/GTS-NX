@@ -1,3 +1,4 @@
+# Rebuild the Streamlit worker for the shared CAD section picker.
 streamlit==1.67.0
 numpy>=2.0,<3
 scipy>=1.14,<2
