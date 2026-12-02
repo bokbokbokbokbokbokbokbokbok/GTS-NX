@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>설계지반정수 표 붙여넣기</title>
+  <style>
+    * { box-sizing:border-box; }
+    body { margin:0; color:#263940; font:14px/1.45 Inter,"Malgun Gothic",sans-serif; }
+    label { display:block; margin-bottom:6px; font-weight:600; }
+    textarea { display:block; width:100%; min-height:108px; padding:8px; border:1px solid #bdcbd0;
+      border-radius:6px; background:white; color:inherit; font:13px/1.45 "IBM Plex Mono","Malgun Gothic",monospace;
+      tab-size:6; resize:vertical; white-space:pre; overflow:auto; }
+    textarea:focus-visible,button:focus-visible { outline:2px solid #177668; outline-offset:1px; }
+    .actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; padding:7px 1px 2px; }
+    button { flex:none; padding:5px 13px; border:1px solid #8eaba9; border-radius:5px; background:white; color:#1e5751; font:inherit; cursor:pointer; }
+    button:disabled { opacity:.5; cursor:default; }
+    output { font-size:12px; color:#45616b; }
+    output[data-error="true"] { color:#923f31; }
+  </style>
+</head>
+<body>
+  <label for="paste-table">한글·Excel 표 붙여넣기</label>
+  <textarea id="paste-table" maxlength="1048576" spellcheck="false" aria-describedby="paste-status" placeholder="표의 셀을 복사한 뒤 여기에 붙여넣으세요 (Ctrl+V)."></textarea>
+  <div class="actions">
+    <button type="button" id="preview" disabled>표 미리보기</button>
+    <output id="paste-status" role="status" aria-live="polite"></output>
+  </div>
+  <script>
+    "use strict";
+    const input=document.getElementById("paste-table"),preview=document.getElementById("preview"),output=document.getElementById("paste-status");
+    const parentOrigin=document.referrer ? new URL(document.referrer).origin : "*";
+    const maxText=1048576,maxHtml=2097152,maxRows=512,maxColumns=128,maxCells=24000;
+    let drawing=null,disabled=false,structured=null,frameHeight=0;
+    function send(type,fields) {
+      window.parent.postMessage({isStreamlitMessage:true,type,...fields},parentOrigin==="null" ? "*" : parentOrigin);
+    }
+    function height() {
+      const n=Math.ceil(document.body.getBoundingClientRect().height);
+      if(n!==frameHeight){frameHeight=n;send("streamlit:setFrameHeight",{height:n});}
+    }
+    function note(text,error=false) {
+      output.value=text;output.dataset.error=String(error);
+      preview.disabled=disabled || !drawing || !input.value.trim();
+    }
+    function withinSize(value,max) {
+      return value.length<=max && new TextEncoder().encode(value).byteLength<=max;
+    }
+    function cellText(cell) {
+      const superscript={"⁰":"0","¹":"1","²":"2","³":"3","⁴":"4","⁵":"5","⁶":"6","⁷":"7","⁸":"8","⁹":"9","⁺":"+","⁻":"-"};
+      function read(node) {
+        if(node.nodeType===3)return node.nodeValue;
+        if(node.nodeType!==1 || /^(?:SCRIPT|STYLE|NOSCRIPT|TEMPLATE|TABLE)$/.test(node.tagName))return "";
+        if(node.tagName==="BR")return " ";
+        let value=Array.from(node.childNodes,read).join("");
+        if(node.tagName==="SUP" || /vertical-align\s*:\s*super\b/i.test(node.getAttribute("style")||"")){
+          value=value.trim().replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]/gu,c=>superscript[c]);
+          if(value && !value.startsWith("^"))value="^"+value;
+        }
+        return /^(?:P|DIV)$/.test(node.tagName) ? " "+value+" " : value;
+      }
+      return read(cell).replace(/[\s\u00a0]+/gu," ").trim();
+    }
+    function decodeTable(html) {
+      if(!withinSize(html,maxHtml))throw Error("복사한 표가 너무 큽니다. 필요한 셀 범위를 줄여 주세요.");
+      // The parser only receives a constant empty document. Clipboard nodes stay inside inert template content.
+      const doc=new DOMParser().parseFromString("<!doctype html><html><body></body></html>","text/html");
+      const inert=doc.createElement("template");inert.innerHTML=html;
+      const tables=Array.from(inert.content.querySelectorAll("table")).filter(t=>!t.parentElement?.closest("table"));
+      if(!tables.length)return null;
+      const result=[];let slots=0,expandedLength=0;
+      for(const table of tables) {
+        const trs=Array.from(table.rows);
+        if(result.length+trs.length>maxRows)throw Error("표의 행 수가 많습니다. 필요한 행을 나누어 붙여넣으세요.");
+        const rows=Array.from({length:trs.length},()=>[]);
+        for(let r=0;r<trs.length;r++) {
+          let col=0;
+          for(const cell of trs[r].cells) {
+            const wide=cell.colSpan || 1;let bottom=r+1;
+            while(bottom<trs.length && trs[bottom].parentElement===trs[r].parentElement &&
+                  (!cell.rowSpan || bottom<r+cell.rowSpan))bottom++;
+            while(col<maxColumns && rows[r].slice(col,col+wide).some(v=>v!==undefined))col++;
+            slots+=(bottom-r)*wide;
+            if(col+wide>maxColumns || slots>maxCells)throw Error("표의 열 또는 셀이 너무 많습니다. 필요한 셀만 붙여넣으세요.");
+            const value=cellText(cell);
+            expandedLength+=(bottom-r)*wide*(value.length+1);
+            if(expandedLength>maxText)throw Error("병합된 셀을 펼친 표가 너무 큽니다. 필요한 셀만 붙여넣으세요.");
+            for(let y=r;y<bottom;y++)for(let x=col;x<col+wide;x++) {
+              if(rows[y][x]!==undefined)throw Error("병합된 셀이 겹칩니다. 원본 표의 셀 범위를 확인하세요.");
+              rows[y][x]=value;
+            }
+            col+=wide;
+          }
+        }
+        result.push(...rows);
+      }
+      const width=result.reduce((n,row)=>Math.max(n,row.length),0);
+      if(result.length*width>maxCells)throw Error("표가 너무 큽니다. 필요한 셀만 붙여넣으세요.");
+      return result.map(row=>Array.from({length:width},(_,i)=>row[i]??""));
+    }
+    function tsv(rows) {
+      return rows.map(row=>row.map(v=>/["\n\r\t]/.test(v) ? '"'+v.replaceAll('"','""')+'"' : v).join("\t")).join("\n");
+    }
+    input.addEventListener("input",()=>{structured=null;note("");});
+    input.addEventListener("paste",e=>{
+      const clip=e.clipboardData;
+      if(!clip || disabled)return;
+      e.preventDefault();
+      try {
+        const html=clip.getData("text/html"),plain=clip.getData("text/plain"),rows=html ? decodeTable(html) : null;
+        const hasText=rows?.some(row=>row.some(v=>v!==""));
+        const hasImage=Array.from(clip.items||[]).some(v=>v.type.startsWith("image/")) ||
+                       (!hasText && /<(?:img|v:imagedata)\b/i.test(html));
+        if(!hasText && !plain.trim() && hasImage){note("그림만 복사되었습니다. 한글·Excel 표의 셀을 복사하세요.",true);return;}
+        const data=hasText ? tsv(rows) : plain;
+        if(!data.trim()){note("복사한 셀의 내용이 없습니다.",true);return;}
+        if(!withinSize(data,maxText))throw Error("표가 너무 큽니다. 필요한 셀만 붙여넣으세요.");
+        const start=input.selectionStart,end=input.selectionEnd,all=start===0 && end===input.value.length;
+        if(!withinSize(input.value.slice(0,start)+data+input.value.slice(end),maxText))throw Error("입력 용량을 초과했습니다.");
+        input.setRangeText(data,start,end,"end");structured=hasText&&all ? rows : null;
+        note(structured ? rows.length+"행 · "+rows[0].length+"열" : "");
+      }catch(error){note(error.message,true);}
+    });
+    function submit() {
+      if(disabled || !drawing || !input.value.trim())return;
+      if(!withinSize(input.value,maxText)){note("표가 너무 큽니다. 필요한 셀만 입력하세요.",true);return;}
+      const nonce=crypto.randomUUID ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
+      const value={nonce,drawing_id:drawing,...(structured ? {rows:structured} : {text:input.value})};
+      send("streamlit:setComponentValue",{dataType:"json",value});note("표를 미리보기로 보냈습니다.");
+    }
+    preview.addEventListener("click",submit);
+    input.addEventListener("keydown",e=>{if(e.key==="Enter"&&(e.ctrlKey||e.metaKey)){e.preventDefault();submit();}});
+    window.addEventListener("message",e=>{
+      if(e.source!==window.parent || e.data?.type!=="streamlit:render" ||
+         (parentOrigin!=="*" && parentOrigin!=="null" && e.origin!==parentOrigin))return;
+      const id=e.data.args?.drawing_id;
+      disabled=Boolean(e.data.disabled);input.disabled=disabled;
+      if(id!==drawing){drawing=id;input.value="";structured=null;note("");}
+      preview.disabled=disabled || !drawing || !input.value.trim();height();
+    });
+    new ResizeObserver(height).observe(document.body);
+    send("streamlit:componentReady",{apiVersion:1});height();
+  </script>
+</body>
+</html>
