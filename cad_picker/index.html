@@ -19,7 +19,8 @@
     button[aria-pressed="true"] { background:#176e64; color:#fff; border-color:#176e64; }
     #road-mode[aria-pressed="true"] { background:#334f99; border-color:#334f99; color:white; }
     #soil-mode[aria-pressed="true"] { background:#765338; border-color:#765338; color:white; }
-    .water-tools,.water-legend { display:flex; gap:5px; align-items:center; flex-wrap:wrap; padding:5px 8px; background:white; border-top:1px solid #dde5e7; }
+    .water-tools,.water-legend,.soil-tools { display:flex; gap:5px; align-items:center; flex-wrap:wrap; padding:5px 8px; background:white; border-top:1px solid #dde5e7; }
+    .soil-tools select { flex:1 1 12rem; }
     .water-tools button[aria-pressed="true"] { background:#006784; border-color:#006784; color:white; }
     .water-legend { font-size:12px; color:#39535d; column-gap:12px; }
     .water-legend span:before { content:""; display:inline-block; width:22px; margin-right:5px; vertical-align:middle; border-top:2px dashed #087594; }
@@ -54,6 +55,10 @@
         <button id="fit" type="button" aria-label="도면 전체 보기">전체</button>
       </div>
     </div>
+    <div class="soil-tools">
+      <label for="section-pick-type">지반층·건물 선택</label>
+      <select id="section-pick-type"><option value="building">건물</option></select>
+    </div>
     <div class="water-tools" id="water-tools" role="group" aria-label="지하수 설정" hidden>
       <button id="water-reference" type="button" aria-pressed="false">기준점 선택</button>
       <button id="water-profile" type="button" aria-pressed="false">수위선 선택</button>
@@ -74,6 +79,6 @@
     </details>
     <span id="announcement" class="sr" aria-live="polite"></span>
   </main>
-  <script src="viewer.js?v=soil-1"></script>
+  <script src="viewer.js?v=section-pick-1"></script>
 </body>
 </html>
