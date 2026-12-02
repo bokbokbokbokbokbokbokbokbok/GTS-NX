@@ -521,7 +521,8 @@ class GTSClient:
             raise ValueError(f'로컬 에이전트: {response.status_code} {detail}')
         return response
     def health(self): return self.request('GET','/health').json()
-    def submit(self, name, data, operation=None, building_plan=None, *, analysis_type=None):
+    def submit(self, name, data, operation=None, building_plan=None, *, analysis_type=None, groundwater_plan=None,
+               soil_plan=None):
         payload = {'filename': name, 'input_base64': base64.b64encode(data).decode('ascii'),
                    'sha256': hashlib.sha256(data).hexdigest()}
         if operation:
@@ -532,6 +533,12 @@ class GTSClient:
             field = 'surface_loads' if building_plan['payload']['schema'] == 'gts-surface-surcharge-v2' else 'building_loads'
             payload[field] = building_plan['payload']
             payload[field + '_sha256'] = building_plan['sha256']
+        if groundwater_plan:
+            payload['groundwater'] = groundwater_plan['payload']
+            payload['groundwater_sha256'] = groundwater_plan['sha256']
+        if soil_plan:
+            payload['soil_materials'] = soil_plan['payload']
+            payload['soil_materials_sha256'] = soil_plan['sha256']
         return self.request('POST', '/jobs', json=payload).json()
 
     def status(self, job_id):
@@ -569,7 +576,7 @@ def app():
     st.set_page_config(page_title='GTS 모델·결과', layout='wide')
     st.title('GTS 모델·결과')
     analysis_type = render_analysis_choice()
-    render_drawing()
+    render_drawing(analysis_type)
     gts_page(analysis_type)
 
 def gts_page(analysis_type):

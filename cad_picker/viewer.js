@@ -3,9 +3,11 @@
 const byId = id => document.getElementById(id);
 const canvas = byId("cad-surface");
 const roadButton = byId("road-mode");
+const soilButton = byId("soil-mode");
 const ctx = canvas.getContext("2d");
 const layerColors = ["#395867", "#698187", "#53779a", "#658876", "#928267", "#8b758a"];
 const numberFormat = new Intl.NumberFormat("ko-KR", {maximumFractionDigits: 4});
+const headFormat = new Intl.NumberFormat("ko-KR",{minimumFractionDigits:3,maximumFractionDigits:3});
 const origin = document.referrer ? new URL(document.referrer).origin : "*";
 
 let view = null;
@@ -33,6 +35,20 @@ let firstMarker = null;
 let hoverLine = null;
 let lastClick = null;
 let lineIndex = null;
+let water = null, waterMode = null, waterHover = null, waterOutline = null;
+let waterGraphics = {};
+let soil = null;
+let soilRegions = [];
+let soilMode = false;
+let hoverSoil = null;
+const waterGuides = {
+  water_reference:"기준 표고를 적용할 CAD 선 위의 지점을 클릭하세요.",
+  water_profile:"지하수위를 나타내는 선을 클릭하세요. 꺾인 폴리선은 전체 형상을 사용합니다.",
+  water_pump:"단면에서 양수 위치를 클릭하세요.",
+  water_boundary_left:"계산에 사용할 좌측 경계의 X 위치를 클릭하세요.",
+  water_boundary_right:"계산에 사용할 우측 경계의 X 위치를 클릭하세요."
+};
+const waterButtons = Object.fromEntries(Object.keys(waterGuides).map(key=>[key,byId(key.replaceAll("_","-"))]));
 let overviewGroups = [];
 const overviewCanvas = document.createElement("canvas");
 let overviewCamera = null;
@@ -96,8 +112,20 @@ function startLineIndex(extent,xy,pathCount) {
   for (let side=1; side<=256; side*=2) {
     levels.push({side,cell:span/side,heads:new Uint32Array(side*side),used:false});
   }
-  lineIndex={xy,levels,starts:new Uint32Array(pathCount),owner:new Uint32Array(n),
+  lineIndex={xy,levels,starts:new Uint32Array(pathCount+1),profiles:new Uint8Array(pathCount),owner:new Uint32Array(n),
              end:new Uint32Array(n),next:new Uint32Array(n)};
+  lineIndex.starts[pathCount]=n;
+}
+
+function markProfile(path,start,end,closed) {
+  if (closed || end-start<2) return;
+  const {xy}=lineIndex;
+  const direction=Math.sign(xy.getFloat64((end-1)*16,true)-xy.getFloat64(start*16,true));
+  for (let i=start; i<end-1; ++i) {
+    const dx=xy.getFloat64((i+1)*16,true)-xy.getFloat64(i*16,true);
+    if (lineIndex.end[i]!==i+1 || direction*dx<=0) return;
+  }
+  lineIndex.profiles[path]=1;
 }
 
 function indexLine(path,start,end) {
@@ -140,6 +168,7 @@ function buildLayers(geometry,extent) {
     for (const leg of item.road_legs || []) {
       if (Number.isInteger(leg) && leg>=0 && start+leg+1<index) indexLine(path,start+leg,start+leg+1);
     }
+    markProfile(path,start,index,item.closed);
   }
   layers = Array.from(grouped.values());
 }
@@ -198,6 +227,7 @@ function buildOverview(overview,extent) {
       if (mask && p+16<end && (mask.getUint8(start>>>3) & (1<<(start&7)))) indexLine(path,start,start+1);
     }
     if (meta>>>31) group.path.closePath();
+    markProfile(path,off/16,end/16,Boolean(meta>>>31));
     off=end;
   }
   if (off!==xy.byteLength) throw new Error("Unreferenced CAD overview points");
@@ -223,7 +253,7 @@ function drawOverview() {
   ctx.drawImage(overviewCanvas,0,0,width,height);
 }
 
-function nearestLine(px,py) {
+function nearestLine(px,py,profileOnly=false) {
   if (!lineIndex) return null;
   const [x,y]=world(px,py), tolerance=6/camera.scale;
   const {xy,levels,owner,starts,end,next}=lineIndex;
@@ -240,6 +270,7 @@ function nearestLine(px,py) {
       for (let col=col0; col<=col1; ++col) {
         for (let link=level.heads[row*level.side+col]; link; link=next[link-1]) {
           const i=link-1, a=i*16, b=end[i]*16;
+          if (profileOnly && !lineIndex.profiles[owner[i]]) continue;
           const ax=xy.getFloat64(a,true), ay=xy.getFloat64(a+8,true);
           const bx=xy.getFloat64(b,true), by=xy.getFloat64(b+8,true);
           const dx=bx-ax, dy=by-ay;
@@ -269,13 +300,20 @@ function status(message) {
   let guide="건물 안을 클릭해 선택하세요.";
   if (roadMode) guide=firstMarker ? "첫 경계선을 선택했습니다. 도로 반대편의 수직 경계선을 클릭하세요."
                                  : "도로선을 클릭하세요. 수직 경계선으로 표시된 도로는 양쪽 선을 하나씩 클릭하세요.";
+  if (waterMode) guide=waterGuides[waterMode];
+  if (soilMode) guide=soil.active_name==="배정 해제" ? "배정을 해제할 지층 내부를 클릭하세요."
+                       : "배정할 지반 ‘"+soil.active_name+"’ · 지층 내부를 클릭하세요. 마치려면 ‘지층 지정’을 다시 누르세요.";
   byId("pick-status").textContent=message || guide;
   byId("cancel-road").hidden=!firstMarker;
   roadButton.setAttribute("aria-pressed",String(roadMode));
+  soilButton.setAttribute("aria-pressed",String(soilMode));
+  for (const [key,button] of Object.entries(waterButtons)) button.setAttribute("aria-pressed",String(key===waterMode));
 }
 
 function clearRoadMode(message) {
   roadMode=false; firstMarker=null; hoverLine=null; lastClick=null;
+  soilMode=false; hoverSoil=null;
+  waterMode=null; waterHover=null; waterOutline=null;
   status(message); schedule();
 }
 
@@ -394,12 +432,249 @@ function drawRoadLine(line,color,weight) {
   ctx.restore();
 }
 
+function validPoint(p) {
+  return Array.isArray(p) && p.length===2 && p.every(Number.isFinite);
+}
+
+function containsSoil(region,x,y) {
+  return x>=region.left && x<=region.right && y>=region.bottom && y<=region.top &&
+         pointInRing(x,y,region.rings[0]) && !region.rings.slice(1).some(hole=>pointInRing(x,y,hole));
+}
+
+function setSoil(props) {
+  const next=props && typeof props.scope_id==="string" && props.scope_id ? props : null;
+  const changed=next?.scope_id!==soil?.scope_id || next?.active_name!==soil?.active_name;
+  if (changed) {
+    lastClick=null; hoverSoil=null;
+    history=history.filter(e=>e.soil_scope_id===undefined);
+  }
+  soil=next;
+  soilRegions=[];
+  for (const item of soil?.regions || []) {
+    const rings=item.rings;
+    if (typeof item.id!=="string" || !rings?.length ||
+        !rings.every(ring=>Array.isArray(ring) && ring.length>=3 && ring.every(validPoint))) continue;
+    const path=new Path2D();
+    for (const ring of rings) addPath(path,ring,true);
+    let left=Infinity,right=-Infinity,bottom=Infinity,top=-Infinity;
+    for (const [x,y] of rings[0]) {
+      left=Math.min(left,x); right=Math.max(right,x); bottom=Math.min(bottom,y); top=Math.max(top,y);
+    }
+    const area=Math.abs(signedArea(rings[0]))-rings.slice(1).reduce((sum,r)=>sum+Math.abs(signedArea(r)),0);
+    if (!(area>0)) continue;
+    const label=validPoint(item.label_point) ? item.label_point : [(left+right)/2,(bottom+top)/2];
+    soilRegions.push({id:item.id,rings,path,left,right,bottom,top,area,label});
+  }
+  soilRegions.sort((a,b)=>a.area-b.area);
+  soilButton.hidden=!soil;
+  soilButton.disabled=blocked || !soil?.active_name || !soilRegions.length;
+  if (!soil || !soil.active_name || !soilRegions.length) {
+    if (soilMode) clearRoadMode();
+  } else if (soilMode && changed) status();
+}
+
+function soilColor(color) {
+  return typeof color==="string" && /^#(?:[a-f\d]{3}|[a-f\d]{6})$/i.test(color) ? color : "#90765a";
+}
+
+function drawSoil() {
+  if (!soil) return;
+  const [left,bottom]=world(0,height),[right,top]=world(width,0);
+  const [ox,oy]=screen(bounds[0],bounds[1]);
+  ctx.save();ctx.translate(ox,oy);ctx.scale(camera.scale,-camera.scale);
+  for (let i=soilRegions.length-1;i>=0;i--) {
+    const r=soilRegions[i];
+    if (r.left>right || r.right<left || r.bottom>top || r.top<bottom) continue;
+    const assignment=soil.assignments?.[r.id], hovered=soilMode && hoverSoil===r.id;
+    if (assignment || hovered) {
+      ctx.fillStyle=soilColor(hovered ? soil.active_color : assignment.color);
+      ctx.globalAlpha=hovered ? .38 : .23;
+      ctx.fill(r.path,"evenodd");
+    }
+    if (soilMode) {
+      ctx.strokeStyle=hovered ? "#714629" : "#876c54";
+      ctx.globalAlpha=hovered ? 1 : .42;
+      ctx.lineWidth=(hovered ? 3 : .85)/camera.scale;
+      ctx.stroke(r.path);
+    }
+  }
+  ctx.restore();
+}
+
+function drawSoilNames() {
+  if (!soil) return;
+  ctx.save();ctx.font="600 12px sans-serif";ctx.textAlign="center";ctx.textBaseline="middle";
+  ctx.lineJoin="round";ctx.lineWidth=3;ctx.strokeStyle="rgba(255,255,255,.93)";ctx.fillStyle="#493b32";
+  for (const r of soilRegions) {
+    const name=soil.assignments?.[r.id]?.name;
+    if (!name) continue;
+    const [x,y]=screen(...r.label);
+    if (x<0 || x>width || y<0 || y>height) continue;
+    ctx.strokeText(name,x,y);ctx.fillText(name,x,y);
+  }
+  ctx.restore();
+}
+
+function overlayPaths(lines) {
+  const path=new Path2D();
+  let count=0;
+  for (const line of lines || []) {
+    if (Array.isArray(line) && line.length>=2 && line.every(validPoint)) { addPath(path,line); count++; }
+  }
+  return count ? path : null;
+}
+
+function setWater(props) {
+  const next=props && typeof props.scope_id==="string" && props.scope_id ? props : null;
+  const changedScope=next?.scope_id!==water?.scope_id;
+  if (changedScope) {
+    if (!roadMode && !soilMode) clearRoadMode();
+    history=history.filter(e=>e.water_scope_id===undefined);
+  }
+  water=next;
+  byId("water-tools").hidden=!water;
+  const available={
+    water_reference:water && (!water.pick_kind || water.pick_kind==="water_reference"),
+    water_profile:water && (!water.pick_kind || water.pick_kind==="water_profile"),
+    water_pump:water?.allow_pump,water_boundary_left:water?.bounds_pick,water_boundary_right:water?.bounds_pick
+  };
+  for (const [kind,button] of Object.entries(waterButtons)) {
+    button.hidden=!available[kind]; button.disabled=blocked;
+  }
+  if (waterMode && !available[waterMode]) clearRoadMode();
+  waterButtons.water_reference.textContent=water?.reference_label || "기준점 선택";
+  const xlines=[];
+  for (const item of water?.xlines || []) {
+    if (typeof item.id!=="string" || !item.id.startsWith("xline:") || !Array.isArray(item.points) || item.points.length!==2 ||
+        !item.points.every(validPoint) || item.points[0][0]===item.points[1][0]) continue;
+    const [[x1,y1],[x2,y2]]=item.points;
+    xlines.push({id:item.id,x1,y1,x2,y2});
+  }
+  waterGraphics={input:overlayPaths([water?.profile]),results:overlayPaths(water?.result_paths),xlines,heads:[]};
+  if (waterGraphics.input && Array.isArray(water.heads_m)) {
+    let ends=[water.profile[0],water.profile[water.profile.length-1]];
+    if (ends[0][0]>ends[1][0]) ends.reverse();
+    for (let i=0; i<2; ++i) {
+      if (Number.isFinite(water.heads_m[i])) {
+        waterGraphics.heads.push({point:ends[i],right:i===1,label:(i===0?"좌 ":"우 ")+headFormat.format(water.heads_m[i])+" m"});
+      }
+    }
+  }
+  byId("water-heads").textContent=waterGraphics.heads.map(h=>h.label).join(" · ");
+  byId("legend-profile").hidden=!waterGraphics.input;
+  byId("legend-result").hidden=!waterGraphics.results;
+  byId("water-legend").hidden=!waterGraphics.input && !waterGraphics.results;
+}
+
+function lineProjection(line,x,y) {
+  const dx=line.x2-line.x1,dy=line.y2-line.y1;
+  const t=Math.min(1,Math.max(0,((x-line.x1)*dx+(y-line.y1)*dy)/(dx*dx+dy*dy)));
+  const sx=line.x1+t*dx,sy=line.y1+t*dy;
+  return {line,t,x:sx,y:sy,d2:(sx-x)**2+(sy-y)**2};
+}
+
+function waterHit(px,py) {
+  const [x,y]=world(px,py), profile=waterMode==="water_profile";
+  const line=nearestLine(px,py,profile);
+  let snap=line ? lineProjection(line,x,y) : null;
+  if (profile) {
+    for (const xl of waterGraphics.xlines) {
+      const hit=lineProjection(xl,x,y);
+      if (hit.d2<=(6/camera.scale)**2 && (!snap || hit.d2<=snap.d2)) snap=hit;
+    }
+  }
+  if (snap || profile || waterMode==="water_reference") return snap;
+  return x>=bounds[0] && x<=bounds[2] && y>=bounds[1] && y<=bounds[3] ? {x,y} : null;
+}
+
+function profileOutline(line) {
+  const path=new Path2D();
+  if (line.id.startsWith("xline:")) {
+    addPath(path,[[line.x1,line.y1],[line.x2,line.y2]]);
+  } else {
+    const id=Number(line.id.split(":")[0]),{xy,starts}=lineIndex;
+    for (let i=starts[id]; i<starts[id+1]; ++i) {
+      const x=xy.getFloat64(i*16,true)-bounds[0],y=xy.getFloat64(i*16+8,true)-bounds[1];
+      if (i===starts[id]) path.moveTo(x,y); else path.lineTo(x,y);
+    }
+  }
+  return path;
+}
+
+function waterStroke(path,color,weight,dash=[]) {
+  if (!path) return;
+  const [x,y]=screen(bounds[0],bounds[1]);
+  ctx.save(); ctx.translate(x,y); ctx.scale(camera.scale,-camera.scale);
+  ctx.lineJoin="round"; ctx.strokeStyle=color; ctx.lineWidth=weight/camera.scale;
+  ctx.setLineDash(dash.map(v=>v/camera.scale)); ctx.stroke(path); ctx.restore();
+}
+
+function pointMark(x,y,color,label) {
+  const [px,py]=screen(x,y);
+  ctx.save(); ctx.fillStyle="white";ctx.strokeStyle=color;ctx.lineWidth=2;
+  ctx.beginPath();ctx.arc(px,py,4.5,0,2*Math.PI);ctx.fill();ctx.stroke();
+  if (label) {
+    ctx.font="600 11px sans-serif"; ctx.textBaseline="bottom"; ctx.textAlign="left";
+    ctx.lineWidth=3;ctx.strokeStyle="white";ctx.strokeText(label,px+7,py-3);
+    ctx.fillStyle=color;ctx.fillText(label,px+7,py-3);
+  }
+  ctx.restore();
+}
+
+function drawHeadLabels() {
+  ctx.save();ctx.font="600 11px sans-serif";ctx.textAlign="left";ctx.textBaseline="middle";
+  let previous=null;
+  for (const head of waterGraphics.heads) {
+    const [x,y]=screen(...head.point);
+    if (x<0 || x>width || y<0 || y>height) continue;
+    const w=ctx.measureText(head.label).width+10;
+    const left=Math.max(1,Math.min(width-w-1,head.right ? x-w-4 : x+4));
+    let top=Math.max(1,Math.min(height-19,y-23));
+    if (previous && left<previous.right && left+w>previous.left && Math.abs(top-previous.top)<18) {
+      top=top+18<height-18 ? top+18 : top-18;
+    }
+    ctx.fillStyle="rgba(246,253,255,.95)";ctx.fillRect(left,top,w,17);
+    ctx.fillStyle="#075e76";ctx.fillText(head.label,left+5,top+8.5);
+    previous={left,right:left+w,top};
+  }
+  ctx.restore();
+}
+
+function drawWater() {
+  if (!water) return;
+  if (water?.extent?.length===2) {
+    ctx.save(); ctx.strokeStyle="#708397"; ctx.lineWidth=1; ctx.setLineDash([3,6]); ctx.beginPath();
+    for (const x of water.extent) {
+      if (!Number.isFinite(x)) continue;
+      const [px]=screen(x,0); ctx.moveTo(px,0); ctx.lineTo(px,height);
+    }
+    ctx.stroke(); ctx.restore();
+  }
+  if (waterMode==="water_profile") {
+    for (const xl of waterGraphics.xlines) drawRoadLine(xl,"#579daa",1.4);
+  }
+  // Paint the dashed input last so coincident computed and input heads are both legible.
+  waterStroke(waterGraphics.results,"#a64164",3.5);
+  waterStroke(waterGraphics.input,"#087594",2.2,[8,5]);
+  drawHeadLabels();
+  if (validPoint(water.reference)) pointMark(...water.reference,"#087594","기준점");
+  if (validPoint(water.pump)) pointMark(...water.pump,"#873c5f","양수");
+  if (waterHover && waterMode) {
+    if (waterMode==="water_profile") waterStroke(waterOutline,"#03768e",4);
+    else {
+      if (waterHover.line) drawRoadLine(waterHover.line,"#087594",2);
+      pointMark(waterHover.x,waterHover.y,"#087594");
+    }
+  }
+}
+
 function draw() {
   frame=0;
   if (!width || !height || !canvas.width || !canvas.height) return;
   ctx.setTransform(canvas.width/width,0,0,canvas.height/height,0,0);
   ctx.fillStyle="#f7fafb"; ctx.fillRect(0,0,width,height);
   grid();
+  drawSoil();
   if (overviewGroups.length) drawOverview();
   ctx.save();
   const [dx,dy]=screen(bounds[0],bounds[1]);
@@ -428,6 +703,8 @@ function draw() {
   }
   if (hover && byTarget.has(hover)) drawTarget(byTarget.get(hover),"#c36a29","rgba(226,144,58,.18)",2.5);
   ctx.restore();
+  drawSoilNames();
+  drawWater();
   labelBoxes=[];
   for (const item of bySelected.values()) {
     const t=byTarget.get(item.id) || item;
@@ -507,7 +784,17 @@ function writeHoverName(id, roadId=null) {
 
 function updateHover(x,y) {
   let id=null,roadId=null,line=null;
-  if (roadMode) line=nearestLine(x,y);
+  const [wx,wy]=world(x,y);
+  let region=null;
+  if (soilMode) {
+    region=soilRegions.find(r=>containsSoil(r,wx,wy)) || null;
+  } else if (waterMode) {
+    const snap=waterHit(x,y);
+    if (waterMode==="water_profile" && snap?.line.id!==waterHover?.line.id) {
+      waterOutline=snap ? profileOutline(snap.line) : null;
+    }
+    waterHover=snap;
+  } else if (roadMode) line=nearestLine(x,y);
   else {
     const badge=hitBadge(x,y);
     if (badge?.road) roadId=badge.id;
@@ -520,14 +807,17 @@ function updateHover(x,y) {
       }
     }
   }
-  const [wx,wy]=world(x,y);
-  byId("coordinates").value="X "+numberFormat.format(wx)+"   Y "+numberFormat.format(wy);
-  canvas.style.cursor=(id!=null || roadId!=null || line) ? "pointer" : "grab";
+  const [cursorX,cursorY]=waterHover ? [waterHover.x,waterHover.y] : [wx,wy];
+  byId("coordinates").value="X "+numberFormat.format(cursorX)+"   Y "+numberFormat.format(cursorY);
+  canvas.style.cursor=waterHover ? "crosshair" : ((id!=null || roadId!=null || line || region) ? "pointer" : "grab");
   writeHoverName(id,roadId);
   if (line) byId("hover-name").value=isMarker(line) ? "수직 경계선" : "도로 선분 · X "+
         numberFormat.format(Math.min(line.x1,line.x2))+" ~ "+numberFormat.format(Math.max(line.x1,line.x2));
-  if (hover!==id || hoverRoad!==roadId || hoverLine?.id!==line?.id) schedule();
+  if (waterHover?.line) byId("hover-name").value=waterMode==="water_profile" ? "수위선 전체 선택" : "CAD 선 위의 점";
+  if (region) byId("hover-name").value=soil.assignments?.[region.id]?.name || "미배정 지층";
+  if (waterMode || hover!==id || hoverRoad!==roadId || hoverLine?.id!==line?.id || hoverSoil!==(region?.id ?? null)) schedule();
   hover=id; hoverRoad=roadId; hoverLine=line;
+  hoverSoil=region?.id ?? null;
 }
 
 function emitPick(value) {
@@ -552,8 +842,29 @@ function choose(id,road=false) {
 
 function pickAt(x,y,time) {
   if (blocked || !view) return;
-  if (lastClick && time-lastClick.time<400 && Math.hypot(x-lastClick.x,y-lastClick.y)<=4) return;
-  if (!roadMode) {
+  if (lastClick && time-lastClick.time<400 && Math.hypot(x-lastClick.x,y-lastClick.y)<=4 &&
+      (!soilMode || hoverSoil===lastClick.region)) return;
+  if (soilMode) {
+    if (!hoverSoil || !soil?.active_name) return;
+    const name=soil.assignments?.[hoverSoil]?.name, removing=soil.active_name==="배정 해제";
+    if (removing ? !name : name===soil.active_name) return;
+    emitPick({kind:"soil_region",id:hoverSoil,soil_scope_id:soil.scope_id,material_name:soil.active_name});
+    status(removing ? "지층 배정 해제를 요청했습니다. 다른 지층도 클릭할 수 있습니다."
+                    : "‘"+soil.active_name+"’ 배정을 요청했습니다. 다른 지층도 클릭할 수 있습니다.");
+  } else if (waterMode) {
+    if (!waterHover || !water) { status(waterGuides[waterMode]); return; }
+    const {line,t,x:cx,y:cy}=waterHover;
+    const event={kind:waterMode,water_scope_id:water.scope_id};
+    if (waterMode==="water_profile") {
+      event.segment_id=line.id;
+      if (!line.id.startsWith("xline:")) event.path_index=Number(line.id.split(":")[0]);
+    } else {
+      event.x=cx; event.y=cy;
+      if (line) { event.segment_id=line.id; event.t=t; }
+    }
+    emitPick(event);
+    clearRoadMode(waterButtons[event.kind].textContent+" 완료");
+  } else if (!roadMode) {
     if (hover==null && hoverRoad==null) return;
     choose(hoverRoad ?? hover,hoverRoad!=null);
   } else if (!hoverLine) {
@@ -572,7 +883,7 @@ function pickAt(x,y,time) {
     emitPick({kind:"road_line",segments:[hoverLine]});
     clearRoadMode("도로선을 선택했습니다. 도로 번호를 클릭하면 교통하중을 편집할 수 있습니다.");
   }
-  lastClick={x,y,time};
+  lastClick={x,y,time,region:hoverSoil};
 }
 
 canvas.addEventListener("pointerdown",e=>{
@@ -590,7 +901,8 @@ canvas.addEventListener("pointermove",e=>{
     if (Math.hypot(dx,dy)>4) drag.moved=true;
     if (drag.moved) {
       camera.x=drag.cx-dx/camera.scale; camera.y=drag.cy+dy/camera.scale;
-      hover=null; hoverRoad=null; hoverLine=null; lastClick=null; fitted=false; canvas.style.cursor="grabbing"; schedule();
+      hover=null; hoverRoad=null; hoverLine=null; waterHover=null; waterOutline=null; hoverSoil=null;
+      lastClick=null; fitted=false; canvas.style.cursor="grabbing"; schedule();
     }
   } else if (!drag) updateHover(x,y);
 });
@@ -606,7 +918,7 @@ canvas.addEventListener("pointerup",e=>{
 canvas.addEventListener("lostpointercapture",()=>{drag=null;});
 canvas.addEventListener("pointercancel",()=>{drag=null;});
 canvas.addEventListener("pointerleave",()=>{
-  if (!drag) { hover=null; hoverRoad=null; hoverLine=null; byId("hover-name").value=""; schedule(); }
+  if (!drag) { hover=null; hoverRoad=null; hoverLine=null; waterHover=null; waterOutline=null; hoverSoil=null; byId("hover-name").value=""; schedule(); }
 });
 canvas.addEventListener("wheel",e=>{
   e.preventDefault();
@@ -632,8 +944,20 @@ canvas.addEventListener("keydown",e=>{
   e.preventDefault();
 });
 document.addEventListener("keydown", e=>{
-  if (e.key==="Escape" && roadMode) { e.preventDefault(); clearRoadMode(); }
+  if (e.key==="Escape" && (roadMode || waterMode || soilMode)) { e.preventDefault(); clearRoadMode(); }
 });
+soilButton.onclick=()=>{
+  const next=!soilMode;
+  clearRoadMode(); soilMode=next; hover=null; hoverRoad=null;
+  writeHoverName(null); status(); canvas.focus({preventScroll:true});
+};
+for (const [kind,button] of Object.entries(waterButtons)) {
+  button.onclick=()=>{
+    const next=waterMode===kind ? null : kind;
+    clearRoadMode();waterMode=next;hover=null;hoverRoad=null;
+    writeHoverName(null);status();canvas.focus({preventScroll:true});
+  };
+}
 roadButton.onclick=()=>{
   const next=!roadMode;
   clearRoadMode(); roadMode=next; status();
@@ -699,6 +1023,8 @@ window.addEventListener("message",event=>{
   active=args.active_id;
   activeRoad=args.active_road_id;
   blocked=Boolean(event.data.disabled);
+  setWater(args.water);
+  setSoil(args.soil);
   roadButton.hidden=!args.road_line_picker || !Array.isArray(args.roads);
   roadButton.disabled=blocked;
   if (roadButton.hidden && roadMode) clearRoadMode();
