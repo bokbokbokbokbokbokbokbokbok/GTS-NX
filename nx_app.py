@@ -98,11 +98,8 @@ class Model(StrictModel):
 
 
 # ---------- solver ----------
-"""Small-strain linear staged FEM. Tension-positive stress; Y upward.
-CST soil, Euler-Bernoulli beams, barycentric embedded trusses. Activations
-are stress-free; material changes preserve accumulated element stress/force.
-This is neither a plasticity solver nor a GTS emulator.
-"""
+# Small-strain staged FEM with tension-positive stress and Y upward. Elements
+# activate stress-free. Material changes retain accumulated stress and force.
 import warnings
 import numpy as np
 from scipy.sparse import coo_matrix
@@ -236,7 +233,7 @@ def solve(model:Model,progress=None):
 
 
 # ---------- mesh ----------
-"""Conforming PSLG mesh for an explicitly defined layered circular tunnel."""
+# Conforming PSLG mesh for the specified layered circular tunnel.
 import math
 import numpy as np
 import triangle
@@ -338,9 +335,11 @@ def build_tunnel(spec,k0=1.0):
     for n,(x,y) in nodes.items():
         if abs(y-bottom)<1e-7: constraints[n]=["x","y"]
         elif abs(x-xmin)<1e-7 or abs(x-xmax)<1e-7: constraints[n]=["x"]
+    surface_edges=[]
     nodal_loads={}; pressure=float(spec.get("surface_pressure_kPa",0))
     for a,b in data["segments"]:
         if abs(xy[a,1]-top)<1e-7 and abs(xy[b,1]-top)<1e-7:
+            surface_edges.append([int(a)+1,int(b)+1])
             length=max(0,min(max(xy[a,0],xy[b,0]),span[1])-max(min(xy[a,0],xy[b,0]),span[0]))
             if length:
                 for node in (a+1,b+1): nodal_loads[int(node)]=(0,nodal_loads.get(int(node),(0,0))[1]-pressure*length/2)
@@ -349,7 +348,7 @@ def build_tunnel(spec,k0=1.0):
         "천단":[cx,cy+radius],"지표 중앙":[cx,top],"좌측 측벽":[cx-radius,cy],"우측 측벽":[cx+radius,cy]}.items()}
     return Model.model_validate({"name":spec["name"],"nodes":nodes,"materials":materials,"elements":elements,
         "constraints":constraints,"nodal_loads":nodal_loads,"probes":probes,
-        "metadata":{"K0":k0,"source":"explicit-parametric-spec","initial_stress":"layered overburden + K0; equilibrated before displacement reset","spec":spec},
+        "metadata":{"K0":k0,"source":"explicit-parametric-spec","surface_edges":surface_edges,"strip_width_m":1.0,"initial_stress":"layered overburden + K0; equilibrated before displacement reset","spec":spec},
         "stages":[{"name":"01 원지반","activate":soil_groups},
                   {"name":"02 변위 초기화","reset_displacement":True},
                   {"name":"03 상반 굴착","deactivate":["exc_upper"]},
@@ -361,7 +360,7 @@ def build_tunnel(spec,k0=1.0):
 
 
 # ---------- importers ----------
-"""Read-only interchange inspection. Never treats .gts as FPN or solver input."""
+# Read-only model and interchange file inspection.
 from collections import Counter
 import csv,io,json,math
 from pathlib import Path
@@ -506,6 +505,8 @@ def result_archive(model,result):
 # ---------- gts_client ----------
 import base64,hashlib
 import requests
+from urllib.parse import quote
+from nfxp_artifacts import MAX_ARCHIVE_BYTES
 
 class GTSClient:
     def __init__(self,url,token=''):
@@ -515,15 +516,35 @@ class GTSClient:
         response=self.session.request(method,self.url+path,timeout=(5,30),allow_redirects=False,**kwargs)
         if response.status_code>=300:
             try: detail=response.json().get('detail','접속 오류')
-            except ValueError: detail='접속 오류'
+            except (ValueError,AttributeError): detail='접속 오류'
+            finally: response.close()
             raise ValueError(f'로컬 에이전트: {response.status_code} {detail}')
         return response
     def health(self): return self.request('GET','/health').json()
-    def submit(self,name,data):
-        return self.request('POST','/jobs',json={'filename':name,'input_base64':base64.b64encode(data).decode(),
-            'sha256':hashlib.sha256(data).hexdigest()}).json()
-    def status(self,job_id): return self.request('GET',f'/jobs/{job_id}').json()
-    def artifacts(self,job_id): return self.request('GET',f'/jobs/{job_id}/artifacts').content
+    def submit(self, name, data, operation=None, building_plan=None):
+        payload = {'filename': name, 'input_base64': base64.b64encode(data).decode('ascii'),
+                   'sha256': hashlib.sha256(data).hexdigest()}
+        if operation:
+            payload.update(operation=operation, input_format='geonx-model-v1')
+        if building_plan:
+            payload['building_loads'] = building_plan['payload']
+            payload['building_loads_sha256'] = building_plan['sha256']
+        return self.request('POST', '/jobs', json=payload).json()
+
+    def status(self, job_id):
+        return self.request('GET', '/jobs/' + quote(job_id, safe='')).json()
+
+    def artifacts(self, job_id):
+        path = '/jobs/' + quote(job_id, safe='') + '/artifacts'
+        with self.request('GET', path, stream=True) as response, io.BytesIO() as body:
+            length = response.headers.get('Content-Length')
+            if length and int(length) > MAX_ARCHIVE_BYTES:
+                raise ValueError('작업 파일이 256 MiB 다운로드 한도를 초과합니다.')
+            for chunk in response.iter_content(256 * 1024):
+                if body.tell() + len(chunk) > MAX_ARCHIVE_BYTES:
+                    raise ValueError('작업 파일이 256 MiB 다운로드 한도를 초과합니다.')
+                body.write(chunk)
+            return body.getvalue()
 
 
 # ---------- ui ----------
@@ -539,176 +560,24 @@ def _secret(name,default=''):
     except (FileNotFoundError,st.errors.StreamlitSecretNotFoundError): return default
 
 def app():
-    st.set_page_config(page_title='GeoNX · 지반해석 워크벤치',page_icon='◈',layout='wide')
-    st.markdown('''<style>
-    .stApp{background:#f4f7fa}.block-container{padding-top:2rem;max-width:1450px}
-    h1,h2,h3{color:#17384b!important}div[data-testid="stMetric"]{background:white;border:1px solid #dce6ed;padding:1rem;border-radius:10px}
-    section[data-testid="stSidebar"]{background:#e9f0f4}div.stButton>button[kind="primary"]{background:#116c77;border-color:#116c77}
-    </style>''',unsafe_allow_html=True)
-    st.caption('GEONX / GEOTECHNICAL ANALYSIS WORKBENCH')
-    st.title('모델 자료에서 계산 결과까지')
-    st.write('도면과 모델 설정을 확인하고, 독립 계산 또는 로컬 GTS 엔진으로 작업을 실행합니다.')
-    page=st.sidebar.radio('작업', ['모델 입력','독립 해석','GTS 엔진 연결','계산 범위'])
-    st.sidebar.divider(); st.sidebar.caption('독립 엔진 0.1 · 2D 선형탄성\n\nGTS NX와 수치 결과 일치 검증 전')
-    if page=='모델 입력': input_page()
-    elif page=='독립 해석': independent_page()
-    elif page=='GTS 엔진 연결': gts_page()
-    else:
-        st.subheader('계산 범위와 연결 상태')
-        st.dataframe(pd.DataFrame([
-            ['자료 분석','FPN 절점·재료·하중·시공단계 원문, DXF 레이어·형상','구현'],
-            ['자동 요소망','JSON으로 정의한 수평 지층 + 원형 터널','구현'],
-            ['독립 계산','CST 평면변형률, 보, 매입 트러스, 굴착·지보 경화','구현 / 선형탄성'],
-            ['GTS 연결','인증된 로컬 에이전트, 작업 대기열, 로그·결과 회수','구현 / 실제 CLI 설정 필요'],
-            ['GTS 일치 검증','실제 샘플 결과와 비교','미완료'],
-            ['비선형 지반','Mohr–Coulomb, 소성영역, 파괴안전율','미지원'],
-            ['자동 변환','임의 DWG/GTS → 완전한 해석 입력','미지원'],
-            ['수리·3D','침투·유효응력 연성, 3D 막장 효과','미지원'],
-        ],columns=['기능','범위','상태']),hide_index=True,width='stretch')
-        st.info('FPN의 누락 설정이나 DXF의 레이어 의미를 임의로 추정하지 않습니다. 비선형 재료를 선형 해석 결과로 표시하지 않습니다.')
+    from drawing_workspace import render_drawing, render_load_transfer
 
-def input_page():
-    st.subheader('01 / 모델 입력')
-    left,right=st.columns([1,1.6],gap='large')
-    with left:
-        method=st.radio('입력 방식',['파일 업로드','로컬 경로'])
-        blob=None; name=None
-        if method=='파일 업로드':
-            upload=st.file_uploader('입력 파일',type=['json','fpn','dxf','gts'],help='GTS 전용 이진 파일은 FPN으로 내보내야 합니다.')
-            if upload: name,blob=upload.name,upload.getvalue()
-        else:
-            st.caption('이 웹앱을 실행하는 컴퓨터의 경로입니다. 클라우드는 사용자의 D: 드라이브에 접근할 수 없습니다.')
-            path=st.text_input('파일 절대 경로',placeholder=r'D:\project\model.json')
-            if st.button('경로에서 읽기'):
-                try: name,blob=local_file(path)
-                except (ValueError,OSError) as exc: st.error(str(exc))
-        if blob is not None:
-            try:
-                kind,value=read_input(name,blob)
-                st.session_state['inspected']=(name,kind,value)
-                st.session_state['source_hash']=hashlib.sha256(blob).hexdigest()
-                if kind=='model':
-                    st.session_state['model']=value.to_json(); st.session_state.pop('results',None)
-                    st.session_state['use_loaded']=True
-                    st.success('계산 모델을 불러왔습니다.')
-                elif kind=='spec':
-                    st.session_state['spec_text']=json.dumps(value,ensure_ascii=False,indent=2)
-                    st.success('형상·지반정수 설정을 불러왔습니다. 독립 해석에서 요소망을 생성하세요.')
-            except (ValueError,KeyError,TypeError,OSError) as exc: st.error(str(exc))
-        st.download_button('입력 양식 JSON 다운로드',json.dumps(default_spec(),ensure_ascii=False,indent=2),file_name='tunnel_spec.json')
-        st.caption('양식의 수치는 기능 확인용 예제입니다. 실제 현장 자료를 포함하지 않습니다.')
-    with right:
-        inspected=st.session_state.get('inspected')
-        if not inspected:
-            st.info('JSON은 계산 모델 또는 자동 모델링 설정을 읽습니다. FPN·DXF는 형상과 설정을 먼저 검토합니다.')
-            return
-        name,kind,value=inspected; st.markdown(f'**선택 파일:** `{name}`')
-        if kind=='fpn':
-            cols=st.columns(3); cols[0].metric('절점',value['counts'].get('NODE',0)); cols[1].metric('삼각요소',value['counts'].get('TRIA',0)); cols[2].metric('시공단계',len(value['stages']))
-            st.caption('원본 단위: '+str(value['units']))
-            st.dataframe(value['materials'],hide_index=True,width='stretch'); st.dataframe(value['stages'],hide_index=True,width='stretch')
-            for notice in value['notices']: st.warning(notice)
-            st.download_button('FPN 분석 원문 JSON',json.dumps(value,ensure_ascii=False),file_name='fpn_inspection.json')
-            st.caption('원문 보존용 분석 JSON이며 독립 계산 모델이 아닙니다. 요소 방향·단위·하중·재료 변경의 명시적 매핑이 필요합니다.')
-        elif kind=='dxf':
-            st.dataframe(value['counts'],hide_index=True,width='stretch')
-            fig,ax=plt.subplots(figsize=(8,4))
-            for e in value['geometry']:
-                p=e['points']; ax.plot([x[0] for x in p],[x[1] for x in p],lw=.7)
-            ax.set_aspect('equal'); st.pyplot(fig); plt.close(fig)
-            st.caption(f"DXF INSUNITS={value['insunits']} · 문자·블록 등 제외: {value['skipped']}")
-            for notice in value['notices']: st.info(notice)
-            st.download_button('추출 좌표 JSON',json.dumps(value,ensure_ascii=False),file_name='dxf_geometry.json')
-        elif kind=='model':
-            st.json({'name':value.name,'nodes':len(value.nodes),'elements':len(value.elements),'stages':[s.name for s in value.stages]})
-            fig=model_figure(value); st.pyplot(fig); plt.close(fig)
-        else: st.json(value,expanded=False)
-
-def independent_page():
-    st.subheader('02 / 독립 해석')
-    st.warning('2D 선형탄성 시공단계 계산입니다. GTS NX 비선형 해석을 대체하거나 소성영역·안전율을 산정하지 않습니다.')
-    left,right=st.columns([1,1.6],gap='large')
-    with left:
-        use_json=st.checkbox('불러온 계산 모델 JSON 사용',value=False,key='use_loaded')
-        if use_json:
-            model_text=st.text_area('계산 모델 JSON',value=st.session_state.get('model',''),height=300)
-            run_text=model_text
-        else:
-            text=st.text_area('형상·지반정수 JSON',value=st.session_state.get('spec_text',json.dumps(default_spec(),ensure_ascii=False,indent=2)),height=300)
-            cases=st.multiselect('K0 계산 경우',[0.5,1.0,2.0],default=[1.0])
-            run_text=text+str(cases)
-            st.caption('단위: m · kN · kPa. 표면 상재하중과 지반 자중을 포함합니다.')
-        fingerprint=hashlib.sha256(run_text.encode()).hexdigest()
-        if st.button('요소망 생성 및 계산',type='primary',width='stretch'):
-            st.session_state.pop('results',None)
-            try:
-                models=[Model.model_validate_json(model_text)] if use_json else [build_tunnel(json.loads(text),k) for k in cases]
-                if not models: raise ValueError('K0 경우를 하나 이상 선택하세요.')
-                bar=st.progress(0,text='요소망과 경계조건 확인 중')
-                results=[]
-                for i,model in enumerate(models):
-                    result=solve(model,lambda p,label:bar.progress((i+p)/len(models),text=f'{i+1}/{len(models)} · {label}'))
-                    results.append((model.to_json(),result))
-                st.session_state['results']=results; st.session_state['result_input']=fingerprint
-                st.session_state['model']=models[0].to_json()
-                st.success('평형 잔차 검사를 통과했습니다. GTS 대조 검증과는 별개입니다.')
-            except (ValueError,KeyError,TypeError,IndexError) as exc: st.error(str(exc))
-    with right:
-        results=st.session_state.get('results')
-        if not results:
-            st.info('왼쪽 예제로 계산 흐름을 확인하거나 실제 지반정수로 바꾼 JSON을 입력하세요.')
-            return
-        if fingerprint!=st.session_state.get('result_input'):
-            st.warning('입력이 변경되었습니다. 아래 결과는 이전 입력의 결과입니다. 다시 계산하세요.')
-        which=st.selectbox('계산 경우',range(len(results)),format_func=lambda i:f"K0={results[i][1]['metadata'].get('K0','사용자 정의')}")
-        serialized,result=results[which]; model=Model.model_validate_json(serialized)
-        rows=summary_rows(result); final=rows[-1]; a,b,c=st.columns(3)
-        a.metric('최종 최대 침하',f"{final['max_settlement_mm']:.3f} mm"); b.metric('활성 요소',final['active_elements']); c.metric('평형 잔차',f"{final['relative_residual']:.1e}")
-        stage_idx=st.select_slider('결과 단계',options=list(range(len(result['stages']))),value=len(result['stages'])-1,format_func=lambda i:result['stages'][i]['name'])
-        fig=model_figure(model,result['stages'][stage_idx]); st.pyplot(fig); plt.close(fig)
-        st.dataframe(pd.DataFrame(rows).rename(columns={'name':'시공단계','max_settlement_mm':'최대침하(mm)','max_displacement_mm':'최대변위(mm)','active_elements':'활성요소','relative_residual':'평형잔차'}),hide_index=True,width='stretch')
-        st.dataframe(pd.DataFrame(result['stages'][stage_idx]['probes']).T,width='stretch')
-        st.download_button('결과·입력·등고선 ZIP',result_archive(model,result),file_name=f'geonx_result_{which+1}.zip',mime='application/zip')
-        st.download_button('계산 모델 JSON',serialized,file_name=f'model_{which+1}.json')
-        st.caption('최대침하는 해당 단계의 활성 절점 전체 기준입니다. 천단침하는 관측점 표에서 확인하세요.')
+    st.set_page_config(page_title='GTS 모델·결과', layout='wide')
+    st.title('GTS 모델·결과')
+    render_drawing()
+    gts_page()
+    render_load_transfer()
 
 def gts_page():
-    st.subheader('03 / GTS 엔진 연결')
-    st.write('GTS NX가 설치되고 라이선스가 확보된 컴퓨터에서 로컬 에이전트를 실행합니다. 웹앱은 해석 입력을 보내고 로그·결과를 받습니다.')
-    url=_secret('NX_AGENT_URL','http://127.0.0.1:8765'); token=_secret('NX_AGENT_TOKEN')
-    st.caption('에이전트 주소: '+url)
-    client=GTSClient(url,token)
-    if st.button('연결 상태 확인'):
-        try:
-            health=client.health(); st.session_state['agent_health']=health
-            if health['configured'] and health['token_configured']: st.success('에이전트와 서버 실행 설정을 확인했습니다. 실제 GTS 계산 검증은 별도입니다.')
-            else: st.warning('에이전트는 응답하지만 실행 명령 또는 인증 설정이 필요합니다.')
-        except Exception as exc: st.error(str(exc))
-    with st.expander('연결 설정 안내'):
-        st.code('python -m uvicorn geonx.agent:app --host 127.0.0.1 --port 8765',language='bash')
-        st.write('NX_AGENT_TOKEN과 NX_GTS_CONFIG를 설정하세요. 실행 명령은 설치 버전에서 확인한 인수만 사용합니다. 저장소 docs/GTS_BRIDGE.md에 설정 예제가 있습니다.')
-        st.info('클라우드 서버의 127.0.0.1은 사용자 PC가 아닙니다. 원격 배포 시 인증된 HTTPS 경로로 로컬 에이전트에 연결해야 합니다.')
-    deck=st.file_uploader('GTS solver 입력 파일',type=['dat','inp'])
-    health=st.session_state.get('agent_health',{})
-    ready=bool(health.get('configured') and health.get('token_configured') and token)
-    if st.button('GTS 엔진에 계산 제출',type='primary',disabled=not(deck and ready)):
-        try:
-            job=client.submit(deck.name,deck.getvalue()); st.session_state['gts_job']=job['id']; st.success('작업을 제출했습니다.')
-        except Exception as exc: st.error(str(exc))
-    if 'gts_job' in st.session_state:
-        job_id=st.session_state['gts_job']
-        if st.button('작업 상태 새로고침'):
-            try: st.session_state['gts_status']=client.status(job_id)
-            except Exception as exc: st.error(str(exc))
-        status=st.session_state.get('gts_status')
-        if status and status['id']==job_id:
-            st.write('상태:',status['status']); st.write(status.get('message','')); st.code(status.get('log','로그 대기 중'))
-            if status['status']=='finished':
-                if st.button('결과 파일 가져오기'):
-                    try: st.session_state['gts_artifacts']=(job_id,client.artifacts(job_id))
-                    except Exception as exc: st.error(str(exc))
-                stored=st.session_state.get('gts_artifacts')
-                if stored and stored[0]==job_id: st.download_button('GTS 결과 ZIP 다운로드',stored[1],file_name='gts_results.zip')
+    from native_workspace import render
+    url = _secret('NX_AGENT_URL', 'http://127.0.0.1:8765')
+    token = _secret('NX_AGENT_TOKEN')
+    client = GTSClient(url, token)
+    try:
+        render(client, bool(token))
+    finally:
+        client.session.close()
 
 
-app()
+if __name__ == '__main__':
+    app()
