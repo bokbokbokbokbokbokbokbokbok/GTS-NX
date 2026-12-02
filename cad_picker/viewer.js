@@ -4,6 +4,7 @@ const byId = id => document.getElementById(id);
 const canvas = byId("cad-surface");
 const roadButton = byId("road-mode");
 const soilButton = byId("soil-mode");
+const sectionPickType = byId("section-pick-type");
 const ctx = canvas.getContext("2d");
 const layerColors = ["#395867", "#698187", "#53779a", "#658876", "#928267", "#8b758a"];
 const numberFormat = new Intl.NumberFormat("ko-KR", {maximumFractionDigits: 4});
@@ -40,6 +41,12 @@ let waterGraphics = {};
 let soil = null;
 let soilRegions = [];
 let soilMode = false;
+let soilChoice = null;
+
+function activeSoil() {
+  return soil?.options?.find(option=>option.id===soilChoice) ||
+         {name:soil?.active_name,color:soil?.active_color};
+}
 let hoverSoil = null;
 const waterGuides = {
   water_reference:"기준 표고를 적용할 CAD 선 위의 지점을 클릭하세요.",
@@ -301,8 +308,11 @@ function status(message) {
   if (roadMode) guide=firstMarker ? "첫 경계선을 선택했습니다. 도로 반대편의 수직 경계선을 클릭하세요."
                                  : "도로선을 클릭하세요. 수직 경계선으로 표시된 도로는 양쪽 선을 하나씩 클릭하세요.";
   if (waterMode) guide=waterGuides[waterMode];
-  if (soilMode) guide=soil.active_name==="배정 해제" ? "배정을 해제할 지층 내부를 클릭하세요."
-                       : "배정할 지반 ‘"+soil.active_name+"’ · 지층 내부를 클릭하세요. 마치려면 ‘지층 지정’을 다시 누르세요.";
+  if (soilMode) {
+    const name=activeSoil().name;
+    guide=name==="배정 해제" ? "배정을 해제할 지층 내부를 클릭하세요."
+                           : "배정할 지반 ‘"+name+"’ · 지층 내부를 클릭하세요.";
+  }
   byId("pick-status").textContent=message || guide;
   byId("cancel-road").hidden=!firstMarker;
   roadButton.setAttribute("aria-pressed",String(roadMode));
@@ -313,6 +323,7 @@ function status(message) {
 function clearRoadMode(message) {
   roadMode=false; firstMarker=null; hoverLine=null; lastClick=null;
   soilMode=false; hoverSoil=null;
+  soilChoice=null; sectionPickType.value="building";
   waterMode=null; waterHover=null; waterOutline=null;
   status(message); schedule();
 }
@@ -449,6 +460,19 @@ function setSoil(props) {
     history=history.filter(e=>e.soil_scope_id===undefined);
   }
   soil=next;
+  const groups=new Map();
+  for (const option of soil?.options || []) {
+    if (!groups.has(option.category)) {
+      const group=document.createElement("optgroup");
+      group.label=option.category;
+      groups.set(option.category,group);
+    }
+    groups.get(option.category).append(new Option(option.name,option.id));
+  }
+  if (soilChoice && !soil?.options?.some(option=>option.id===soilChoice)) clearRoadMode();
+  sectionPickType.replaceChildren(new Option("건물","building"),...groups.values());
+  sectionPickType.value=soilChoice || "building";
+  sectionPickType.disabled=blocked;
   soilRegions=[];
   for (const item of soil?.regions || []) {
     const rings=item.rings;
@@ -468,7 +492,7 @@ function setSoil(props) {
   soilRegions.sort((a,b)=>a.area-b.area);
   soilButton.hidden=!soil;
   soilButton.disabled=blocked || !soil?.active_name || !soilRegions.length;
-  if (!soil || !soil.active_name || !soilRegions.length) {
+  if (!soil || !activeSoil().name || !soilRegions.length) {
     if (soilMode) clearRoadMode();
   } else if (soilMode && changed) status();
 }
@@ -487,7 +511,7 @@ function drawSoil() {
     if (r.left>right || r.right<left || r.bottom>top || r.top<bottom) continue;
     const assignment=soil.assignments?.[r.id], hovered=soilMode && hoverSoil===r.id;
     if (assignment || hovered) {
-      ctx.fillStyle=soilColor(hovered ? soil.active_color : assignment.color);
+      ctx.fillStyle=soilColor(hovered ? activeSoil().color : assignment.color);
       ctx.globalAlpha=hovered ? .38 : .23;
       ctx.fill(r.path,"evenodd");
     }
@@ -845,12 +869,14 @@ function pickAt(x,y,time) {
   if (lastClick && time-lastClick.time<400 && Math.hypot(x-lastClick.x,y-lastClick.y)<=4 &&
       (!soilMode || hoverSoil===lastClick.region)) return;
   if (soilMode) {
-    if (!hoverSoil || !soil?.active_name) return;
-    const name=soil.assignments?.[hoverSoil]?.name, removing=soil.active_name==="배정 해제";
-    if (removing ? !name : name===soil.active_name) return;
-    emitPick({kind:"soil_region",id:hoverSoil,soil_scope_id:soil.scope_id,material_name:soil.active_name});
+    const material=activeSoil();
+    if (!hoverSoil || !material.name) return;
+    const removing=material.name==="배정 해제";
+    if (removing && !soil.assignments?.[hoverSoil]) return;
+    emitPick({kind:"soil_region",id:hoverSoil,soil_scope_id:soil.scope_id,material_name:material.name,
+              ...(material.id ? {material_id:material.id} : {})});
     status(removing ? "지층 배정 해제를 요청했습니다. 다른 지층도 클릭할 수 있습니다."
-                    : "‘"+soil.active_name+"’ 배정을 요청했습니다. 다른 지층도 클릭할 수 있습니다.");
+                    : "‘"+material.name+"’ 배정을 요청했습니다. 다른 지층도 클릭할 수 있습니다.");
   } else if (waterMode) {
     if (!waterHover || !water) { status(waterGuides[waterMode]); return; }
     const {line,t,x:cx,y:cy}=waterHover;
@@ -946,9 +972,27 @@ canvas.addEventListener("keydown",e=>{
 document.addEventListener("keydown", e=>{
   if (e.key==="Escape" && (roadMode || waterMode || soilMode)) { e.preventDefault(); clearRoadMode(); }
 });
+sectionPickType.onchange=()=>{
+  const choice=sectionPickType.value;
+  clearRoadMode();
+  if (choice==="building") return;
+  if (!soilRegions.length) {
+    status("도면에서 닫힌 지층 영역을 찾지 못했습니다.");
+    return;
+  }
+  soilChoice=choice;
+  sectionPickType.value=choice;
+  soilMode=true;
+  hover=null; hoverRoad=null;
+  status(); schedule();
+};
 soilButton.onclick=()=>{
   const next=!soilMode;
   clearRoadMode(); soilMode=next; hover=null; hoverRoad=null;
+  if (next && soil?.options?.some(option=>option.id===soil.active_id)) {
+    soilChoice=soil.active_id;
+    sectionPickType.value=soilChoice;
+  }
   writeHoverName(null); status(); canvas.focus({preventScroll:true});
 };
 for (const [kind,button] of Object.entries(waterButtons)) {
