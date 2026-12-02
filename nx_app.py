@@ -570,11 +570,11 @@ def app():
 
 def gts_page():
     from native_workspace import render
-    url = _secret('NX_AGENT_URL', 'http://127.0.0.1:8765')
+    url = _secret('NX_AGENT_URL')
     token = _secret('NX_AGENT_TOKEN')
-    client = GTSClient(url, token)
+    client = GTSClient(url or 'http://127.0.0.1:8765', token)
     try:
-        render(client, bool(token))
+        render(client, bool(token), bridge_configured=bool(url))
     finally:
         client.session.close()
 

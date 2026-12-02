@@ -24,9 +24,6 @@ def _drawing_changed():
                 "native_job", "native_job_files", "native_job_status", "load_table_result",
                 "building_selection", "pick_target_cache"):
         st.session_state.pop(key, None)
-    has_upload = st.session_state.get("section_dwg") is not None
-    if not has_upload:
-        st.session_state["native_file_source"] = "보관 모델"
     st.session_state.pop("native_job_input", None)
 
 
@@ -42,6 +39,7 @@ def _add_building(selection, target):
     selection["items"].append(item)
     selection["next_number"] = number + 1
     selection["active_id"] = item["id"]
+    selection["active_road_id"] = None
     return item
 
 
@@ -73,6 +71,28 @@ def _span_target(event, bounds):
     return {"id": ident, "x_min": left, "x_max": right, "y_min": low, "y_max": high}
 
 
+def _accept_road_pick(selection, event, bounds):
+    roads = selection["roads"]
+    if event["kind"] == "road_span":
+        target = _span_target(event, bounds)
+        if target is None:
+            return False
+        item = next((r for r in roads if _same_footprint(r, target)), None)
+        if item is None:
+            number = selection["next_road_number"]
+            item = {**target, "id": f"road-{number}", "number": number,
+                    "pressure_kpa": selection.get("new_road_pressure", 13.0)}
+            roads.append(item)
+            selection["next_road_number"] += 1
+    else:
+        item = next((r for r in roads if r["id"] == event.get("id")), None)
+        if item is None:
+            return False
+    changed = selection.get("active_road_id") != item["id"]
+    selection["active_road_id"] = item["id"]
+    return changed
+
+
 def _accept_picks(selection, message, view_id, targets, bounds=None):
     """Apply each distinct UI click once, including clicks buffered during a rerun."""
     if not isinstance(message, dict) or message.get("view_id") != view_id:
@@ -91,6 +111,9 @@ def _accept_picks(selection, message, view_id, targets, bounds=None):
         if not isinstance(nonce, str) or not nonce or len(nonce) > 128 or nonce in seen:
             continue
         seen.append(nonce)
+        if event.get("kind") in ("road_span", "road_focus"):
+            changed |= _accept_road_pick(selection, event, bounds)
+            continue
         if event.get("kind") == "span":
             span = _span_target(event, bounds)
             if span is None:
@@ -106,8 +129,9 @@ def _accept_picks(selection, message, view_id, targets, bounds=None):
                     ident = item["id"]
                     break
         if ident in selected:
-            changed |= selection["active_id"] != ident
+            changed |= selection["active_id"] != ident or selection.get("active_road_id") is not None
             selection["active_id"] = ident
+            selection["active_road_id"] = None
         elif ident in by_id:
             _add_building(selection, by_id[ident])
             selected.add(ident)
@@ -134,21 +158,44 @@ def _edit_ranges(selection, drawing_id):
             elif number:
                 item.update(x_min=start, x_max=end)
                 selection["active_id"] = item["id"]
+                selection["active_road_id"] = None
                 st.rerun()
             else:
                 _add_building(selection, {"id": f'manual-{selection["next_number"]}', "x_min": start, "x_max": end})
                 st.rerun()
 
 
+def _edit_road_pressures(selection, drawing_id):
+    roads = selection["roads"]
+    st.subheader("도로 교통하중")
+    if not roads:
+        selection["new_road_pressure"] = st.number_input(
+            "도로 교통하중 (kPa)", min_value=0.0, value=selection.get("new_road_pressure", 13.0),
+            key="new_road_q_" + drawing_id)
+        st.caption("미리보기에서 ‘도로 양 끝 찍기’를 누르고 도로의 양 끝을 클릭하세요.")
+    for road in roads:
+        number = road["number"]
+        prefix = "현재 선택 · " if road["id"] == selection.get("active_road_id") else ""
+        st.caption(f'{prefix}{number}번 도로 · 도면 X {road["x_min"]:g} ~ {road["x_max"]:g}')
+        pressure, remove = st.columns([3, 1], vertical_alignment="bottom")
+        key = f'{drawing_id}_{number}'
+        road["pressure_kpa"] = pressure.number_input(f"{number}번 도로 교통하중 (kPa)", min_value=0.0,
+                                                    value=road["pressure_kpa"], key="road_q_" + key)
+        if remove.button("제외", key="remove_road_" + key, help=f"{number}번 도로 제외"):
+            roads.remove(road)
+            if selection.get("active_road_id") == road["id"]:
+                selection["active_road_id"] = roads[-1]["id"] if roads else None
+            st.rerun()
+
+
 def _edit_pressures(selection, drawing, unit):
     items = selection["items"]
     st.subheader(f"선택한 건물 {len(items)}동")
-    if items:
+    if items and not selection.get("active_road_id"):
         active = next(item for item in items if item["id"] == selection["active_id"])
         st.caption(f'현재 선택 · {active["number"]}번 건물 · 도면 X {active["x_min"]:g} ~ {active["x_max"]:g}')
-    else:
+    elif not items:
         st.caption("미리보기에서 하중을 적용할 건물을 순서대로 클릭하세요.")
-    loads, missing = [], []
     for item in items:
         number = item["number"]
         pressure, remove = st.columns([3, 1], vertical_alignment="bottom")
@@ -162,25 +209,36 @@ def _edit_pressures(selection, drawing, unit):
                 selection["active_id"] = items[-1]["id"] if items else None
             st.rerun()
         item["pressure_kpa"] = q
-        if q is None or not math.isfinite(q) or q < 0:
-            missing.append(str(number))
-        elif unit:
-            loads.append({"name": f"{number}번 건물", "x_min_m": item["x_min"] * _UNITS[unit],
-                          "x_max_m": item["x_max"] * _UNITS[unit], "pressure_kpa": q})
     _edit_ranges(selection, drawing["sha256"])
+    _edit_road_pressures(selection, drawing["sha256"])
+    loads, refs, missing = [], [], []
+    roads = selection["roads"]
+    for kind, label, group in [("building", "건물", items), ("road", "도로 교통하중", roads)]:
+        for item in group:
+            name = f'{item["number"]}번 {label}'
+            q = item["pressure_kpa"]
+            if q is None or not math.isfinite(q) or q < 0:
+                missing.append(name)
+            elif unit:
+                ref = {kind + "_number": item["number"]}
+                loads.append({"name": name, "x_min_m": item["x_min"] * _UNITS[unit],
+                              "x_max_m": item["x_max"] * _UNITS[unit], "pressure_kpa": q,
+                              **(ref if roads else {})})
+                refs.append(ref)
     if missing:
-        st.caption(", ".join(missing) + "번 건물의 하중을 입력하세요.")
-    if items and not unit:
+        st.caption(", ".join(missing) + " 값을 입력하세요.")
+    if (items or roads) and not unit:
         st.caption("하중 범위를 m로 환산할 실제 도면 좌표 단위를 선택하세요.")
-    valid = not missing and (not items or unit is not None)
-    payload = {"schema": "gts-building-surcharge-v1", "drawing_sha256": drawing["sha256"],
+    valid = not missing and (not (items or roads) or unit is not None)
+    payload = {"schema": "gts-surface-surcharge-v2" if roads else "gts-building-surcharge-v1",
+               "drawing_sha256": drawing["sha256"],
                "drawing_unit": unit, "coordinate_system": "section XY", "direction": "global -Y",
                "reference_width_m": 1.0, "pressure_basis": "horizontal_projection", "loads": loads}
     st.session_state["section_loads"] = {"valid": valid, "payload": payload, "sha256": _canonical_digest(payload),
-                                         "building_numbers": [item["number"] for item in items] if valid else []}
+                                       "load_refs": refs}
     if loads and valid:
         total = math.fsum((row["x_max_m"] - row["x_min_m"]) * row["pressure_kpa"] for row in loads)
-        st.caption(f"적용 {len(loads)}동 · 단면 종방향 1 m당 하향 합력 {total:,.3f} kN")
+        st.caption(f"건물 {len(items)}동 · 도로 {len(roads)}구간 · 단면 종방향 1 m당 하향 합력 {total:,.3f} kN")
 
 
 def render_drawing():
@@ -190,7 +248,7 @@ def render_drawing():
     with right:
         st.subheader("CAD 단면 미리보기")
     if upload is None:
-        right.caption("DWG를 올리면 이곳에서 단면을 확대하고 건물 위치를 확인할 수 있습니다.")
+        right.caption("DWG를 올리면 도면에서 건물을 선택하고 도로 교통하중의 적용 구간을 지정할 수 있습니다.")
         return
     state = st.session_state
     if "section_drawing" not in state:
@@ -221,6 +279,8 @@ def render_drawing():
         st.caption(f'CAD에 기록된 단위 {_CAD_UNITS.get(inspection["insunits"], inspection["insunits"])} · '
                    f'표시 형상 {inspection.get("display_count", len(inspection["geometry"])):,}개')
         selection = state.setdefault("building_selection", {"items": [], "next_number": 1, "active_id": None, "seen": {}})
+        selection.setdefault("roads", [])
+        selection.setdefault("next_road_number", 1)
         _edit_pressures(selection, drawing, unit)
     with right:
         if inspection["geometry"] or inspection.get("overview"):
@@ -229,9 +289,10 @@ def render_drawing():
                 cached = (view_id, build_pick_targets(inspection))
                 state["pick_target_cache"] = cached
             targets = cached[1]
-            event = cad_picker(inspection["geometry"], targets, selection["items"], selection["active_id"],
+            road_id = selection.get("active_road_id")
+            event = cad_picker(inspection["geometry"], targets, selection["items"], None if road_id else selection["active_id"],
                                view_id, key="cad_picker_" + view_id, overview=inspection.get("overview"),
-                               bounds=inspection.get("bounds"))
+                               bounds=inspection.get("bounds"), roads=selection["roads"], active_road_id=road_id)
             if _accept_picks(selection, event, view_id, targets, inspection.get("bounds")):
                 st.rerun()
         else:
@@ -246,14 +307,14 @@ def render_load_transfer():
         return
     from native_load_table import inspect_surface, prepare_load_table
     from nfxp_library import prepare_analysis_download
-    with st.expander("GTS NX에 건물 하중 반영", expanded=True):
+    with st.expander("GTS NX 지표하중표", expanded=True):
         st.write("같은 단면의 MEC에서 지표면 절점 번호를 읽어 GTS NX 하중 테이블을 만듭니다.")
-        catalog = st.session_state.get("catalog_load_case") if st.session_state.get("native_file_source") == "보관 모델" else None
-        options = ["선택한 보관 모델", "MEC 업로드"] if catalog else ["MEC 업로드"]
-        source = st.radio("하중을 적용할 요소망", options, horizontal=True)
+        catalog = st.session_state.get("catalog_load_case")
+        source = st.radio("하중을 적용할 요소망", ["MEC 업로드", "선택한 보관 모델"], horizontal=True) if catalog else "MEC 업로드"
         data = name = None
         if source == "MEC 업로드":
-            upload = st.file_uploader("동일 단면 GTS 모델의 MEC", type=["mec"], key="building_mesh")
+            upload = st.file_uploader("동일 단면 GTS 모델의 MEC", type=["mec"],
+                                      key="building_mesh_" + plan["payload"]["drawing_sha256"])
             if upload is not None:
                 name, data = upload.name, upload.getvalue()
         else:
@@ -271,12 +332,11 @@ def render_load_transfer():
             low, high = surface["model_x_range"]
             st.caption(f"GTS 지표면 X 범위 {low:g} ~ {high:g} m · 좌표계 XY")
             if surface.get("existing_load_cards"):
-                st.caption("이 MEC에는 기존 하중이 있습니다. 건물 하중표는 별도 하중 세트를 추가하므로, 같은 건물의 기존 하중이 있는지 확인하세요.")
+                st.caption("이 MEC에는 기존 하중이 있습니다. 새 하중표를 적용할 때 같은 위치의 건물·교통하중이 중복되는지 확인하세요.")
             shift = st.number_input("도면에서 모델로의 X 이동량 (m)", value=0.0,
                                     help="모델 X = 도면 X를 m로 환산한 값 + 이동량")
-            loads = [{**r, "x_min_m": r["x_min_m"]+shift, "x_max_m": r["x_max_m"]+shift,
-                      "building_number": number} for number, r in zip(plan["building_numbers"], plan["payload"]["loads"])
-                     if r["pressure_kpa"] > 0]
+            loads = [{**r, **ref, "x_min_m": r["x_min_m"]+shift, "x_max_m": r["x_max_m"]+shift}
+                     for r, ref in zip(plan["payload"]["loads"], plan["load_refs"]) if r["pressure_kpa"] > 0]
             nodes = surface["surface"]
             xs = [n["x_m"] for n in nodes]
             ys = [n["y_m"] for n in nodes]
@@ -293,8 +353,8 @@ def render_load_transfer():
                               xaxis_title="GTS X (m)", yaxis_title="GTS Y (m)")
             fig.update_yaxes(scaleanchor="x", scaleratio=1)
             st.plotly_chart(fig, width="stretch", key="load_target_preview", config={"displaylogo": False})
-            token = _canonical_digest(["numbered-building-sets-v1", hashlib.sha256(data).hexdigest(), plan["sha256"], shift])
-            confirm = st.checkbox("선택한 MEC가 같은 단면이며 건물 좌표가 일치합니다.", key="match_" + token)
+            token = _canonical_digest(["surface-load-sets-v2", hashlib.sha256(data).hexdigest(), plan["sha256"], shift])
+            confirm = st.checkbox("선택한 MEC가 같은 단면이며 하중 구간 좌표가 일치합니다.", key="match_" + token)
             if st.button("GTS NX 하중표 생성", disabled=not confirm):
                 state = prepare_load_table(data, loads, per_building=True)
                 st.session_state["load_table_result"] = (token, state)
@@ -304,9 +364,10 @@ def render_load_transfer():
                 st.download_button("GTS NX 하중표 다운로드 (.xlsx)", table["data"], file_name=table["filename"],
                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
                 st.caption(f'지표면 절점 {len(table["forces"])}개 · 전체 FY {table["total_fy_kn"]:,.3f} kN')
-                st.dataframe([{"건물": f'{entry["building_number"]}번', "GTS 하중 세트": entry["name"],
+                st.dataframe([{"하중 구간": (f'{entry["road_number"]}번 도로' if "road_number" in entry
+                                            else f'{entry["building_number"]}번 건물'), "GTS 하중 세트": entry["name"],
                                "수직력 FY (kN)": entry["total_fy_kn"]} for entry in table["load_sets"]],
                              hide_index=True, width="stretch")
-                st.write("GTS NX에서 하중 테이블을 불러온 뒤, 건물 번호별 하중 세트를 해당 시공단계에 활성화하세요.")
+                st.write("GTS NX에서 하중 테이블을 불러온 뒤, 각 하중 세트를 해당 시공단계에 활성화하세요.")
         except (ValueError, OSError) as exc:
             st.warning(str(exc))

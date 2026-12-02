@@ -48,10 +48,11 @@ def _catalog_download(item, kind):
                   stored["filename"], stored["data"], key + "_download")
 
 
-def _catalog():
+def _catalog(models=None):
     st.session_state.pop("catalog_load_case", None)
     st.caption("보관 폴더에서 단면과 계산 조건을 선택하세요. 이 화면은 기존 GTS NX 원본을 제공합니다.")
-    models = list_models()
+    if models is None:
+        models = list_models()
     if not models:
         st.info("이 서버에서 보관 모델을 찾지 못했습니다. 로컬 실행 시 GEO_NX_TRAINING_DIR로 모델 폴더를 지정할 수 있습니다.")
         return
@@ -192,8 +193,11 @@ def _bridge(client, authenticated):
     if st.session_state.get("native_model_handoff"):
         sources.append("웹앱에서 생성한 모델")
     sources.append("GTS 모델 또는 해석 입력")
-    source = st.radio("작업 입력", sources,
-                      horizontal=True, key="native_job_input")
+    if len(sources) == 1:
+        st.session_state.pop("native_job_input", None)
+        source = sources[0]
+    else:
+        source = st.radio("작업 입력", sources, horizontal=True, key="native_job_input")
     data = name = operation = building_plan = None
     ready = False
     if source == "업로드한 단면 DWG":
@@ -208,10 +212,13 @@ def _bridge(client, authenticated):
         plan = st.session_state.get("section_loads")
         if not plan or not plan["valid"]:
             ready = False
-            st.caption("도면과 건물 하중 입력을 확인한 뒤 제출할 수 있습니다.")
+            st.caption("도면과 지표하중 입력을 확인한 뒤 제출할 수 있습니다.")
         elif plan["payload"]["loads"]:
             building_plan = plan
-            if capabilities.get("building_surface_pressures_v1") is not True:
+            if plan["payload"]["schema"] != "gts-building-surcharge-v1":
+                ready = False
+                st.caption("도로 교통하중은 아래 GTS NX 지표하중표를 만들어 적용하세요.")
+            elif capabilities.get("building_surface_pressures_v1") is not True:
                 ready = False
                 st.caption("현재 서버에서 건물 하중 전송을 지원하지 않습니다. 아래에서 GTS NX용 하중표를 만들 수 있습니다.")
     elif source == "웹앱에서 생성한 모델":
@@ -270,6 +277,8 @@ def _bridge(client, authenticated):
         st.session_state.pop("native_job_status", None)
         st.session_state.pop("native_job_files", None)
         st.success("작업 서버에 제출했습니다.")
+    if source == "업로드한 단면 DWG" and (not plan or not plan["valid"]):
+        return
     job = st.session_state.get("native_job")
     if not job or job["source"] != identity:
         return
@@ -295,12 +304,15 @@ def _bridge(client, authenticated):
             _job_files(client, job, status)
 
 
-def render(client, authenticated):
-    mode = st.radio("파일 출처", ["보관 모델", "GTS 작업 서버"], horizontal=True, key="native_file_source")
+def render(client, authenticated, bridge_configured=False):
+    st.session_state.pop("catalog_load_case", None)
     try:
-        if mode == "보관 모델":
-            _catalog()
-        else:
+        models = list_models()
+        if models:
+            with st.expander("보관 모델 및 해석 결과"):
+                _catalog(models)
+        if authenticated or bridge_configured:
+            st.subheader("GTS 작업 서버")
             _bridge(client, authenticated)
     except requests.RequestException:
         st.error("GTS 작업 서버에 접속할 수 없습니다. 서버 주소와 실행 상태를 확인하세요.")

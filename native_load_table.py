@@ -11,7 +11,7 @@ from zipfile import ZipFile, ZIP_DEFLATED
 
 from shapely.geometry import LinearRing, Polygon
 
-from building_loads import vertical_edge_forces
+from building_loads import numbered_load_identity, vertical_edge_forces
 from nfxp_artifacts import validate_mec
 
 
@@ -212,7 +212,10 @@ def _force_balance(forces, xmin, ranges):
 
 
 def prepare_load_table(mec_bytes, loads, *, per_building=False):
-    """Integrate simultaneous positive-down kPa bands over horizontal X for a 1 m strip."""
+    """Integrate simultaneous positive-down kPa bands for a 1 m strip.
+
+    per_building exports individual B or R sets for numbered buildings and roads.
+    """
     result = inspect_surface(mec_bytes)
     surface = result["surface"]
     xmin, xmax = result["model_x_range"]
@@ -221,12 +224,12 @@ def prepare_load_table(mec_bytes, loads, *, per_building=False):
     if not isinstance(loads,(list,tuple)) or not 1 <= len(loads) <= 100:
         raise ValueError("하중 구간을 1~100개 입력해 주세요.")
     if per_building:
-        numbers = [load.get("building_number") if isinstance(load, dict) else None for load in loads]
-        if (not all(type(n) is int and n > 0 for n in numbers) or len(set(numbers)) != len(numbers)):
-            raise ValueError("건물별 하중 세트에는 중복되지 않는 양의 정수 건물 번호가 필요합니다.")
-    building_sets, workbook_rows = [], []
+        identities = [numbered_load_identity(load) for load in loads]
+        if len(set(identities)) != len(identities):
+            raise ValueError("같은 종류의 하중 번호가 중복되었습니다.")
+    load_sets, workbook_rows = [], []
     node_by_id = {p["node"]: p for p in surface} if per_building else {}
-    for load in loads:
+    for index, load in enumerate(loads):
         try:
             start, end, pressure = (_number(load[k]) for k in ("x_min_m", "x_max_m", "pressure_kpa"))
         except (KeyError, TypeError, OverflowError) as exc:
@@ -234,37 +237,43 @@ def prepare_load_table(mec_bytes, loads, *, per_building=False):
         if not xmin <= start < end <= xmax or pressure <= 0:
             raise ValueError(f"하중은 양수여야 하며 X 구간은 지표 범위 {xmin:.6f}~{xmax:.6f} m 안에 있어야 합니다.")
         ranges.append((start,end,pressure))
-        building_forces = defaultdict(float) if per_building else totals
+        band_forces = defaultdict(float) if per_building else totals
         for a,b in zip(surface, surface[1:]):
             left = max(start, a["x_m"])
             right = min(end, b["x_m"])
             if right <= left:
                 continue
             fy_a, fy_b = vertical_edge_forces(a["x_m"], b["x_m"], left, right, pressure)
-            building_forces[a["node"]] += fy_a
-            building_forces[b["node"]] += fy_b
+            band_forces[a["node"]] += fy_a
+            band_forces[b["node"]] += fy_b
         if per_building:
-            number = load["building_number"]
-            if len(workbook_rows) + len(building_forces) > 1_048_574:
-                raise ValueError("건물별 절점 하중 수가 Excel Force 시트의 최대 행 수를 초과합니다.")
+            field, number = identities[index]
+            is_road = field == "road_number"
+            prefix = f"R{number}" if is_road else f"B{number}"
+            if len(workbook_rows) + len(band_forces) > 1_048_574:
+                raise ValueError("절점 하중 수가 Excel Force 시트의 최대 행 수를 초과합니다.")
             rows = []
-            for node, fy in building_forces.items():
+            for node, fy in band_forces.items():
                 rows.append({**node_by_id[node], "fy_kn":fy})
                 totals[node] += fy
             total, moment = _force_balance(rows, xmin, [(start,end,pressure)])
-            signature = (number, start, end, pressure)
+            signature = (prefix if is_road else number, start, end, pressure)
             stamp = sha256((result["mec_sha256"] + repr(signature)).encode()).hexdigest()[:12]
-            name = f"B{number}_{stamp}"
-            building_sets.append({"building_number":number, "name":name, "total_fy_kn":total,
-                                  "moment_about_xmin_kn_m":moment, "node_count":len(rows)})
-            workbook_rows.extend({**p, "set_name":name, "force_name":f"B{number}_N{p['node']}"} for p in rows)
+            name = f"{prefix}_도로 교통하중_{stamp}" if is_road else f"{prefix}_{stamp}"
+            load_sets.append({field:number, "name":name, "total_fy_kn":total,
+                              "moment_about_xmin_kn_m":moment, "node_count":len(rows)})
+            workbook_rows.extend({**p, "set_name":name, "force_name":f"{prefix}_N{p['node']}"} for p in rows)
     forces = [{**p,"fy_kn":totals[p["node"]]} for p in surface if p["node"] in totals]
     total, moment = _force_balance(forces, xmin, ranges)
-    identity = sorted(zip(numbers, ranges)) if per_building else sorted(ranges)
+    identity = sorted(ranges)
+    if per_building:
+        # Keep the original building-only filename for existing project records.
+        identifiers = identities if any(field == "road_number" for field, _ in identities) else [n for _, n in identities]
+        identity = sorted(zip(identifiers, ranges))
     stamp = sha256((result["mec_sha256"] + repr(identity)).encode()).hexdigest()[:12]
     set_name = "DWG_SURFACE_" + stamp
     if per_building:
-        return {**result, "forces":forces, "total_fy_kn":total, "load_set":None, "load_sets":building_sets,
+        return {**result, "forces":forces, "total_fy_kn":total, "load_set":None, "load_sets":load_sets,
                 "moment_about_xmin_kn_m":moment, "filename":f"{set_name}.xlsx",
                 "data":_fill_workbook(workbook_rows, None)}
     return {**result, "forces": forces, "total_fy_kn": total, "load_set": set_name,

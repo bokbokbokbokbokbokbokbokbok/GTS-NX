@@ -227,7 +227,7 @@ def _surface_intervals(model, surface_edges):
         if not all(type(n) is int for n in pair) or incidence.get(_edge(a,b)) != 1:
             raise ValueError("지표 절점 쌍이 삼각형 망의 외곽 요소변과 일치하지 않습니다.")
         if not math.isclose(thickness[_edge(a,b)], 1., rel_tol=1.e-12):
-            raise ValueError("건물 상재하중은 면외 단위폭 1 m인 지표 요소에 적용할 수 있습니다.")
+            raise ValueError("지표하중은 면외 단위폭 1 m인 지표 요소에 적용할 수 있습니다.")
         xa, xb = float(model.nodes[a][0]), float(model.nodes[b][0])
         if xa == xb:
             raise ValueError("지표 요소변의 수평 투영 폭이 0입니다.")
@@ -248,6 +248,15 @@ def vertical_edge_forces(xa, xb, loaded_start, loaded_end, pressure_kpa):
     return -downward*(1-fraction_right), -downward*fraction_right
 
 
+def numbered_load_identity(row):
+    """A building and a road have independent positive-integer numbering."""
+    fields = [key for key in ("building_number", "road_number") if isinstance(row, dict) and key in row]
+    if len(fields) != 1 or type(row[fields[0]]) is not int or row[fields[0]] < 1:
+        raise ValueError("하중마다 양의 정수로 된 건물 번호 또는 도로 번호 한 가지가 필요합니다.")
+    field = fields[0]
+    return field, row[field]
+
+
 def apply_building_loads(model, loads, surface_edges=None):
     """Add uniform vertical footprint pressure (kPa) to a fresh Model and report signed nodal increments.
 
@@ -258,10 +267,10 @@ def apply_building_loads(model, loads, surface_edges=None):
     if model.units != "m-kN-kPa" or model.analysis != "linear-elastic-plane-strain":
         raise ValueError("m·kN·kPa 단위를 사용하는 평면변형률 모델이 필요합니다.")
     if model.metadata.get("strip_width_m", 1.) != 1.:
-        raise ValueError("건물 하중을 적용할 모델의 면외 폭은 1 m여야 합니다.")
+        raise ValueError("지표하중을 적용할 모델의 면외 폭은 1 m여야 합니다.")
     if not isinstance(model.metadata.get("building_surcharges", []), list):
         raise ValueError("모델에 저장된 기존 건물 하중 목록을 확인하세요.")
-    rows, forces = [], defaultdict(float)
+    rows, forces, identities = [], defaultdict(float), set()
     intervals = []
     if loads:
         intervals = _surface_intervals(model, surface_edges if surface_edges is not None else model.metadata.get("surface_edges"))
@@ -269,27 +278,36 @@ def apply_building_loads(model, loads, surface_edges=None):
         try:
             start,end,p = (float(row[key]) for key in ("x_min","x_max","pressure_kpa"))
         except (KeyError,ValueError,TypeError,OverflowError) as exc:
-            raise ValueError("각 건물의 시작·끝 X(m)와 하중(kPa)을 숫자로 입력하세요.") from exc
+            raise ValueError("각 하중의 시작·끝 X(m)와 압력(kPa)을 숫자로 입력하세요.") from exc
         if not all(math.isfinite(v) for v in (start,end,p)) or p <= 0 or end <= start:
-            raise ValueError("건물 폭과 지표하중은 양수여야 합니다.")
+            raise ValueError("범위의 폭과 지표하중은 양수여야 합니다.")
+        number_field = {}
+        label = "건물"
+        if "building_number" in row or "road_number" in row:
+            field, number = numbered_load_identity(row)
+            if (field, number) in identities:
+                raise ValueError("같은 종류의 하중 번호가 중복되었습니다.")
+            identities.add((field, number))
+            number_field[field] = number
+            label = f"도로 교통하중 R{number}" if field == "road_number" else f"{number}번 건물"
         cursor = start
         for xa,xb,a,b in intervals:
             lo,hi = max(start,xa),min(end,xb)
             if lo >= hi:
                 continue
             if lo != cursor:
-                raise ValueError("건물의 지정 범위 중 지표 요소변으로 연결되지 않은 구간이 있습니다.")
+                raise ValueError("하중 범위 중 지표 요소변으로 연결되지 않은 구간이 있습니다.")
             left, right = vertical_edge_forces(xa, xb, lo, hi, p)
             forces[a] += left
             forces[b] += right
             cursor = hi
         if cursor != end:
-            raise ValueError("건물의 지정 범위가 지표면 밖에 있거나 중간 구간이 비어 있습니다.")
-        rows.append({"label":str(row.get("label","건물")), "x_min":start, "x_max":end,
+            raise ValueError("하중 범위가 지표면 밖에 있거나 중간 구간이 비어 있습니다.")
+        rows.append({**number_field, "label":str(row.get("label",label)), "x_min":start, "x_max":end,
                      "pressure_kpa":p,"downward_kn":p*(end-start)})
     total = math.fsum(r["downward_kn"] for r in rows)
     if not math.isfinite(total) or not math.isclose(-math.fsum(forces.values()),total,rel_tol=1.e-12):
-        raise ValueError("건물 하중 합계가 유효한 등가절점하중과 일치하지 않습니다.")
+        raise ValueError("지표하중 합계가 유효한 등가절점하중과 일치하지 않습니다.")
     reference_x = intervals[0][0] if intervals else 0.
     nodal_moment = math.fsum(fy * (model.nodes[n][0]-reference_x) for n,fy in forces.items())
     applied_moment = math.fsum(-r["downward_kn"] * ((r["x_min"]-reference_x)+(r["x_max"]-reference_x))/2
@@ -302,8 +320,12 @@ def apply_building_loads(model, loads, surface_edges=None):
         if not math.isfinite(fy+increment):
             raise ValueError(f"절점 {node}의 수직하중 합이 유한 범위를 초과했습니다.")
         result.nodal_loads[node] = (fx,fy+increment)
-    if rows:
-        result.metadata.setdefault("building_surcharges",[]).extend(rows)
+    for row in rows:
+        key = "road_surcharges" if "road_number" in row else "building_surcharges"
+        existing = result.metadata.setdefault(key, [])
+        if not isinstance(existing, list):
+            raise ValueError("모델에 저장된 기존 지표하중 목록을 확인하세요.")
+        existing.append(row)
     return result, {"reference_width_m":1., "total_downward_kn":total, "loads":rows,
                     "node_fy_kn":dict(forces), "moment_reference_x_m":reference_x,
                     "moment_kn_m":nodal_moment}
