@@ -1,33 +1,61 @@
-파일 업로드하면 파일안에 레이어 분석해서 중심선이 될 레이어를 선택할 수 있는 칸도 추가해줘
+"""Streamlit entry point for the existing survey preview."""
 
-파일끌어서 업로드할 수 있게 해줘
+from base64 import b64encode
+from gzip import compress
+from pathlib import Path
 
-dwg파일도 올릴 수 있게 해줘
+import streamlit as st
 
-그리고 미리보기 캐드 기능과 동일하게 휠클릭으로 이동하는 기능도 추가해줘
 
-조사 중심으로 클릭 지전 반경이 아니라 중심선 레이어 고른 선형 반경이야
+@st.cache_data(show_spinner=False)
+def survey_html(template: str, map_data: bytes) -> str:
+    encoded_map = b64encode(compress(map_data, compresslevel=5)).decode("ascii")
+    map_script = f"""
+const surveyMap = (() => {{
+  let data;
+  return () => data ??= fetch('data:application/octet-stream;base64,{encoded_map}')
+    .then(response => new Response(
+      response.body.pipeThrough(new DecompressionStream('gzip'))
+    ).json());
+}})();
+"""
+    substitutions = {
+        '<script type="module">': '<script type="module">\n' + map_script,
+        "  if (location.protocol!=='http:') return;\n": "",
+        """    projectMapsRequest ??= fetch('/project-map.json').then(async response=>{
+      if (!response.ok) throw Error('현황도를 불러오지 못했습니다.');
+      const map=await response.json();
+      return map;
+    });""": "    projectMapsRequest ??= surveyMap();",
+        "const canConvertDwg = location.protocol === 'http:';": "const canConvertDwg = false;",
+        "$('gims-water-form').hidden=location.protocol==='file:' || !/^\\d+$/.test(national?.station_id ?? '');":
+            "$('gims-water-form').hidden=true;",
+    }
+    for old, new in substitutions.items():
+        if template.count(old) != 1:
+            raise ValueError("기존 조사 화면의 버전을 확인하세요.")
+        template = template.replace(old, new, 1)
+    cloud_css = """
+<style>
+  #export, details:has(#hub-key-form), #gims-water-form { display: none; }
+</style>
+"""
+    return template.replace("</head>", cloud_css + "</head>", 1)
 
-건물들을 순서대로 번호를 나열해주고 미리보기에상에서도 번호가 표기되었으면 좋겠어
 
-현재 미리보기에 그려져있는 건물들이 캐드 기반으로 그려진것이라면 캐드를 사용하는건 터널 중심선만 사용되어야하고 그외에 것들은 내가 제공한 사이트 혹은 건축물HUB api로만 사용되어져야 해
+def main() -> None:
+    st.set_page_config(page_title="연도변 조사", layout="wide")
+    root = Path(__file__).resolve().parent
+    try:
+        template = (root / "survey-local.html").read_text(encoding="utf-8")
+        map_data = (root / "project-map.json").read_bytes()
+        preview = survey_html(template, map_data)
+    except (OSError, ValueError) as error:
+        st.error(f"조사 화면을 열 수 없습니다. 배포 파일을 확인하세요. ({error})")
+        return
+    st.info("DXF 미리보기와 수위 CSV 집계를 지원합니다. DWG 변환, 온라인 API 조회, 양식 엑셀 출력은 로컬 앱에서 사용할 수 있습니다.")
+    st.iframe(preview, height=1200, alt="연도변 조사 미리보기")
 
-명칭 미제공인 곳은 지번주소를 기입해줘
 
-건물명와 동명칭을 같이 적어야해
-
-지상층수와 높이 건물명은 건축HUB 건축물대장 정보를 우선으로 사용해서 결과 뽑아줘
-
-API 건축물대장정보 서비스에서 씨리얼지도에서의 건물정보와 맞는지 검증할 필요가 있어 검증 시 불일치한 결과가 있을 경우 조사결과 옆에 비고란에 검증 불일치로 인한 확인필요라고 표시해줘
-
-그리고 미리보기에서 도로도 표현해줘
-
-씨리얼 정보처럼 공원같은 녹지지대도 표현해줘
-
-미리보기 웹앱으로 만들어주고 반경에 따른 결과를 연도변 조사 결과양식으로 뽑아줬으면 해
-
-그리고 그 안에 시트를 따로 추가해서 건물하중_250923 이 엑셀도 추가해줬으면 해
-
-관측망 3년간의 최저 최고 변동폭으로 나타내주는것도 표기해줘야하는데 공공데이터포털에서 api로 활용할 수 있는지 먼저 확인하고 가능하면 적용해줘
-
-그럼 보조관측망은 따로 csv 파일을 넣을 수 있는 칸을 만들어줘 총 3개가 되겠지
+if __name__ == "__main__":
+    main()
