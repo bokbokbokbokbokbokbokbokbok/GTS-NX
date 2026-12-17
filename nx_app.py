@@ -50,6 +50,52 @@ def verify_password(expected):
         st.session_state["survey_error"] = "비밀번호가 맞지 않습니다."
 
 
+
+# The selected drawing stays inside the browser. Only the pinned converter is fetched.
+DWG_BROWSER = r'''
+// LibreDWG via MLightCAD libredwg-web (GPL-3.0): https://github.com/mlightcad/libredwg-web
+let activeDwgWorker;
+async function convertDwgInBrowser(file) {
+  const buffer = await file.arrayBuffer();
+  if (!/^AC10\d{2}$/.test(new TextDecoder().decode(buffer.slice(0,6)))) throw Error('지원되는 DWG 도면인지 확인해 주세요.');
+  if (activeDwgWorker) activeDwgWorker();
+  return new Promise((resolve,reject) => {
+    const url = URL.createObjectURL(new Blob(["\nconst base = '@mlightcad/libredwg-web@0.9.12/';\nasync function asset(path, sha) {\n  for (const host of ['https://cdn.jsdelivr.net/npm/', 'https://unpkg.com/']) {\n    try {\n      const response = await fetch(host + base + path, {\n        credentials:'omit', referrerPolicy:'no-referrer', signal:AbortSignal.timeout(14000)\n      });\n      if (!response.ok) continue;\n      const bytes = await response.arrayBuffer();\n      const actual = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), b => b.toString(16).padStart(2,'0')).join('');\n      if (actual === sha) return bytes;\n    } catch (_) {}\n  }\n  throw Error('변환 모듈에 연결하지 못했습니다. 인터넷 연결을 확인하거나 ASCII DXF로 저장해 주세요.');\n}\nself.onmessage = async ({data:buffer}) => {\n  let url;\n  try {\n    const [script, wasmBinary] = await Promise.all([\n      asset('dist/libredwg-web.js', 'adbc7e2dae9b9da8848adf4cc88c2f334260bc9d6f91c252e6c54cfb7ecb2ed9'),\n      asset('wasm/libredwg-web.wasm', '39a35d440dd44fb0ab0e8fa7c59dd6d551adaf42d6672bbf18bb1dacb9298cf0')\n    ]);\n    url = URL.createObjectURL(new Blob([script], {type:'text/javascript'}));\n    const {createModule, LibreDwg} = await import(url);\n    const instance = await createModule({wasmBinary:new Uint8Array(wasmBinary),print:()=>{},printErr:()=>{}});\n    const bytes = LibreDwg.createByWasmInstance(instance).dwg_write_dxf(buffer);\n    if (!bytes || bytes.byteLength > 64*1024*1024) throw Error('도면을 변환할 수 없거나 변환 결과가 너무 큽니다. ASCII DXF로 저장해 주세요.');\n    const header = new TextDecoder().decode(bytes.slice(0,16384));\n    const version = Number(header.match(/\\$ACADVER\\s+1\\s+AC(\\d{4})/)?.[1]);\n    const cp = header.match(/\\$DWGCODEPAGE\\s+3\\s+ANSI_(\\d+)/i)?.[1];\n    const legacy = ({949:'euc-kr',932:'shift_jis',936:'gbk',950:'big5',1252:'windows-1252'})[cp];\n    let contents;\n    try { contents = new TextDecoder('utf-8',{fatal:true}).decode(bytes); }\n    catch (_) { contents = new TextDecoder(version < 1021 && legacy ? legacy : 'utf-8').decode(bytes); }\n    if (!/\\r?\\n\\s*EOF\\s*$/i.test(contents)) throw Error('변환 결과가 완전하지 않습니다. ASCII DXF로 저장해 주세요.');\n    self.postMessage({contents});\n  } catch (error) {\n    self.postMessage({error:error?.message || 'DWG 변환에 실패했습니다.'});\n  } finally { if (url) URL.revokeObjectURL(url); }\n};\n"], {type:'text/javascript'}));
+    let worker;
+    try { worker = new Worker(url, {type:'module'}); }
+    catch (_) { URL.revokeObjectURL(url); reject(Error('이 브라우저에서 DWG를 열 수 없습니다. ASCII DXF를 사용해 주세요.')); return; }
+    const end = error => {
+      clearTimeout(timer); worker.terminate(); URL.revokeObjectURL(url);
+      if (activeDwgWorker === cancel) activeDwgWorker = null;
+      if (error) reject(Error(error));
+    };
+    const cancel = () => end('다른 도면이 선택됐습니다.');
+    const timer = setTimeout(() => end('DWG 변환 시간이 초과됐습니다. 작은 도면이나 ASCII DXF로 다시 시도해 주세요.'),55000);
+    activeDwgWorker = cancel;
+    worker.onerror = () => end('DWG 변환을 실행하지 못했습니다. ASCII DXF로 저장해 주세요.');
+    worker.onmessage = ({data}) => { end(data.error); if (!data.error) resolve(data.contents); };
+    worker.postMessage(buffer,[buffer]);
+  });
+}
+const canConvertDwg = Boolean(window.Worker && window.crypto?.subtle);
+'''
+
+
+def add_browser_dwg(html):
+    marker = "const canConvertDwg = false;"
+    start = "        const response = await fetch('/api/dwg',"
+    end = "        contents = await response.text();"
+    if html.count(marker) != 1 or html.count(start) != 1:
+        return html
+    prefix, rest = html.split(start, 1)
+    discarded, found, suffix = rest.partition(end)
+    if not found or len(discarded) > 1200:
+        return html
+    html = prefix + "        contents = await convertDwgInBrowser(file);" + suffix
+    html = html.replace("DWG를 변환하려면 로컬 서버에서 웹앱을 열어주세요.", "이 브라우저에서 DWG 변환을 할 수 없습니다. ASCII DXF로 저장해 주세요.", 1)
+    return html.replace(marker, DWG_BROWSER, 1)
+
+
 def main():
     st.set_page_config(page_title="연도변조사 가상 데모", layout="wide")
     st.title("연도변조사 가상 데모")
@@ -73,6 +119,9 @@ def main():
         st.stop()
     # Hide actions that depend on the original local server.
     css = "<style>#gims-water-form, details:has(#hub-key-form) {display:none!important}</style>"
+    html = add_browser_dwg(html)
+    st.caption("DWG는 브라우저에서 변환합니다. 외부참조나 블록 안의 중심선은 미리보기에 표시되지 않을 수 있습니다.")
+    st.markdown("DWG 변환: [MLightCAD LibreDWG-Web](https://github.com/mlightcad/libredwg-web) (GPL-3.0)")
     st.iframe(html.replace("</head>", css + "</head>", 1), height=1200, alt="연도변조사 가상 데모")
 
 
