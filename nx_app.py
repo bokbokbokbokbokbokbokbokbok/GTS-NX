@@ -1,49 +1,80 @@
-"""Streamlit entry point for the existing survey preview."""
-
-from base64 import b64decode, b64encode
-from gzip import compress, decompress
+"""Streamlit entry point for the synthetic survey demo."""
+from collections import deque
+from hashlib import sha256
+from hmac import compare_digest
+from os import environ
+from pathlib import Path
+from threading import Lock
+from time import monotonic
 
 import streamlit as st
 
 
-TEMPLATE = (
-    b"H4sIAAAAAAAA/9S9S3PcSJYuuNevCCF7WAHRwwWH4xkUksWUKCW79GpSquwuJpsXjEAwUAoCLAAhkUXGtbGx2c9y1rO/izs2s5xfNH1/xNh3HA9HRJDK7Nt3"
-    b"MZIZA/DHcffjx8/LjztePJ3mk+r2OhnMq6vFj09e4GewiLPLyPiSG0hI4umPTwaDF1dJFQ8m87gokyoyltVsFBhdRhZfJZHxNU2+XedFZQwmeVYlWRUZ39Jp"
-    b"NY+mydd0kozohQ3SLK3SeDEqJ/EiiYQCU6XVIvnxv/3v//Xf/rf/9d/+r/958P/+n//3v/2X/2fw3/6P//rf/pf/8uK5ykbBRZp9GRTJIjLSSZ4Zg3mRzCJj"
-    b"GlfxmClQZXWLsuMiz6u7WZ5Vo1l8lS5ux8a7eHG5zAZv8mqeTgxmnCSXeTL4fGSwMs7KUZkU6Wxvki/yYvyD8O2JdPcu4smXyyJfZtPxD0kykzNnj0CW6d+T"
-    b"sXCub/ZGoyqJF+MfrNAL3eneaLRIs2T8w3SSeIm/evLs7iK/QfE0uxxf5MU0KUYX+c3qyUU+vb27iovLNBtbqyfAdFLcTdPyehHfjmeL5GYvXqSX2Sitkqty"
-    b"PEmyKin2LuPrsbCvb/au4+kUIIV7fTOYLOKr66Hwrm+Y8/Ubc73rG7PXdWHbM+k1Y5vNZk2Dg7juw2iRzKpxvKzyptTUnolkslclN9VomkzyIq7SPBtneZbo"
-    b"OJDXN6sn/Couvtx1qTYwU8Px7am4mK6ezAWb22wu2bU+bKHVEuH1zWpu6yk+UqSe4qC9qzjN7q7iG0VTY+FZ1vXNXg2WBtEg8rJIp3v4M6qSq+tFXCWjSb5Y"
-    b"XmXl2A6Au6s0u4pvhhYTs8JU+A00/Np2H7/y6zfm2MCvPjtlFRfV6gm/jrNkcadh/ts8rZI9Ne9jcX0zKPNFOh18jYuhohSzzhwV8TRdloTPvfxrUswW+bfx"
-    b"PJ1Ok2yPSGgeT/NvY2uADqHjPwhfho5jBasncZlOk7u2y8BFf/wYlQXEUcnB3G5m/SKvqvxqDDQ/WcQXyUKh+luSXs6rsedaG1OdZtfLipXJIplU7GJZVXlG"
-    b"dcZpNk+KtKqnvX6ry4+zvBqegtVERZxdJmfmGoQNDP0wuZjG0+kadvzrmx5dz2azdqYwa1dpVpOE9b2W72rSsaz/afWk7sVkWZR5Mb7OU1psa6hoio3nmB99"
-    b"ln9Iwpk7s9sC07SMLxbJ9C6/jidpdTvm7l4Ne5rM4uWiwYveMa1De/EE6x2UmhdjRSzgMuaetnKKBmlWg6Qqv36AxjTQNQT/+mZgrZ7weZpV7IeyiqtlqS8z"
-    b"u1vATuL5vrUHSKO5wobgrrt6wqdFfj36e54ldxriO9YEOtQmdhqX82Q6+MEPwkkYr81ssD6z3iyehXobg+tNot3b3mPpuaFn65V5Wo6mRXx5mWaXNd62YFfv"
-    b"wHQ2k8nFXr6siKHba3hVFercUT6blUk1HtlYITU2x8nVdXXbcnTwzTbvFAJrlBRFXkRVsUzO7uqex7Ed2BKcpEjKpCr7AgHrmJZqkz1oFuAiuRmLPvnzb3nx"
-    b"pbyOJ8ndJjPw1hcLL5MJ+PsIcuHfIYbk9c0A3HoPVUbfivh6jD9rgAfldZzdPY74xJ05SdJCdq5vBkQcPXJxN+deX60X+WK63nSNqnVxR8hMr+LiVl/Rvc49"
-    b"RC4qhVh8B2ULd7AC13FAy3GWLePF6FtcJcXoKr5Jr5ZXfT4iZ3Zy0Wc8FmbnKr6+u87LlERwkSziKv2a9BeMMwtmwerJD1f5NBnJaW+gVpd+GhdpPAL9lMk0"
-    b"MkB9Rkt+4Ke/EwuAHF9jfcnp4D8PeJYX1Xyd6tsSDYu9LOKLvSpfTuajmOZooyRkaZZml0xLyouLtMIK1qBcpNnl6skkzr7G3Wq5WOSTLzrXq/mWEuTSsa5v"
-    b"mOt8nTNSHMy97/RKQW96tNk6pyVylWTV3e8Q9bqaAc1HAzMol1dEkt+TSF2V0/w6yc4GPw5I4tX1zYYKIBqCtTZmeXG1yRrctVI/DpRe0EOtosjRJM8ytcRa"
-    b"5cMiLjAg3t/jxuvLdU2crJ78oJYFjAxdODdTZ/sEUuGjXrgF1NLpSGlduthRrOh7YnENQovBuB1smlE3FTmto/KH+fJi9CW5HREit+uYPe1yoLpN9crbbLI5"
-    b"OXp3fjsN9GptmdXt2u+sGIhZMcAvacyNktjj90k21cetlMgfZnleXRdpVo1U0+yHeDodXSzTBWbgAVQUyXUSV0O0NZqlFatRIyQWI9Bjrp788SqZpvGw0+x9"
-    b"D+vzbssQtzeCEYlZsVo9UYyIcTIzO94ZX5T5YlklezU6R8nXJKtKZdaQrUPDbwTd92WM4neEHBg9hSJoyNcNM6ChUGjvmnLU8AOPSED1t1ZxCCRxcAWxsR8p"
-    b"UzY03QDWMta15NlsNpmsnvBFcplka/K9L7E3ZXu9pENNI/TdmResIaeFTkJ+PL5IZnmR3NW+gLFh7G1dVfVKF9c3zUrH0q1pTmGzG7puIPgytEKvr7P5iUwc"
-    b"aFnx1fUiaSlypDq20ada5hR5PF0v0pPKQSKnfl8C/nDhxmEItnUdF18eq30hphext1bbS8ILj5henk8XcfZo+9MkmWy0H/sXs9jqkM7TbLJYTpPtIHx3Mr1w"
-    b"1kBYiR97oQZiWsTfMOMNhIb1rtGTdJ3EvVg9+UEtEprMte4/UDN2HN+aro+EErVuFHofthgQluXHXm/m1UTyClYXkfJda0ITbwNDqbskYR6vnlBRXcx0fVrE"
-    b"12Uybh72aO2OSJEeZzktkXWbuJqzanqncQ8s2Z4dNCC7/vsCqZp3rKqs0smX2z2Utvrr2Z75M3/1pIIPaVAVSuVkzStXBm4yXSPimTcTXSW+yCexwkJfwKye"
-    b"VNPxIi6r0WSeLqbKKPwKrTGrRtnyKinSybiKL5aLuMB7iQqNdt2MGbxJ8bPZIs+LUZHMkiLJJlh7D7AQgeIPCQBy+DzI8le196zhg4rBEM9c1ZphM/suZn/1"
-    b"5MmL57WfEB7DSZFeVz8+eTpbZqTNDCtWmndGfvHXZFIZUQQrPZ8Nkhu4N8udHWOZTZNZmiVT42mTeZVPl4tkX/3wumhUDs2x0YDtIKnaOzvql8dX0331OCzN"
-    b"8RAe1s0GLhf5Rbz4NE/L/e5xXN3fl8liZvLrIv+rg/ZWw2qelqwdi3lnLMtkUFZFOqmMva9xMagiT/qBkD4rI25Znhc60g/D0BKOkMJzWRo5gRMI6QVCWKEr"
-    b"vWRkWyyO3sXVnH88em6zJBLJSFhsHnFL+I4r7dB2RRg60g5dVkSuz+3Q9f3QFdIKbGmzrK3tsDyyn9VvbBFJLhzhhrbnSjdkk+juskiS7Fs6mY8ttkjLizwb"
-    b"j0IupAgtT9A/dh0XaTm2uZS+bYfC8zzPZxf5ZV7F45HvcCuwVCrSr+JpkU7HI8m9wA9lQP9CVuRXEF3ccW3Z/GMXSZGNfe7I0A2atL/GX+KiisfC8nhg+b4I"
-    b"HfrHZjDhxyPhc9VU3d5FsSzLZFGOHS49P/RdVlb55Ms8X1yNRcAtN7B99S9gcTVPoI5J7gtPSt9lebnIx8Li7cA8z1+x8+ju6mp8V+XnV0mVFGNuWWLFJv0k"
-    b"sWKzSk+RlhOsmLEsR7PK0DKEbVnPZSj9FZvF1VzP4YEdBCv25SrVUwPXVnAmcx2ObXEhvMCxbCm9wHJVmau015ZnhVw6vi0CD4gDbD07kStmpNl0rYvoux8G"
-    b"jqhzb6e93FBgimy5Yv2OqsacFbudrhV3Vmwy3+z7imFPQS9rWyp92kOuWLE062Hbdp26b9uQ4oWu5Sl8pJmxXtGyLNcKLEtgzlBmc3iOJTAVlvTcYLViy+j5"
-    b"6a/l+a+jX5//OvzVPHt+udes8cE7xbHS2bA6Lc/MIqmWRTbA894sL4ZY8ymLow/E0PiX5LYcViZLopJX+dv8W1K8jMtkaPIiuV7Ek2S4ZIZhsnk0Enu7u/MX"
-    b"MV8k2WU13zPT2XCYRvHp/Mx8rGoURUnXi/Rs1fZ0OqzMO/SnZCmLWRLdrVgRVby8XqTV0Ng1TFiWw44Tm3cNHF4V6dXQXJl8li6qpNhaaIWeTJeTRMsFaggF"
-    b"Udm0ExnmXl0l5dfLcj58apmsOk1PrbP+wM6i9FScsWrF7lYmy6I7MNqx3nRCvPc99sBOjUWeLeLKYMYirhZ51j5cGmeNhgbc76PgJUqOqxWbxtXyaoxdrOXV"
-    b"y3yaGKyYrTVRzKJr7L69XuRxNazMFVvE1bm1VmoRV1ZUPZurXLGZK7pcezPX7nKrcjP7vCrrAnm22XSeXTZt59k52RObJSi9P5KmxkZv8+yy6W6ebXY3zy7r"
-    b"/saL63m8lk1pmw1dxldX60ULuDBmaTI9h4JxHmeXi2RrFydbujBRXbjZwMeNtT5htxtlbjfKzDfKzNeLfNko8mUDzJfvltjA13qBi7UCF+sFig0I2wqdaw2h"
-    b"1PH5QfTUWjE45dcAIEnVP8qqYcWEZa5YmS+reR/Esro6QSrBmd9eJ8VFvki1ySG0telUrMq/XZaBs9YiLbjz67iIr8qOB7GHeVB/dCbg1gy7D7hJXkfHMks3"
-    b"FhalRRUpZmX0bnjOKnOv3NkZamDK9tFcsVmRX513KlIfWj9TEef1Va9Q09AEDW3UGJb3971eE/Vn8RSLo99344/ZcrEwoiiq9mtkgntFBswxY5zwplZUrVh8"
-    b"k5ZbumEk37JyOTX2JMDUcmZnZySeRlHJ02ya3HyYDSteLi/KqoAjzTQfzhaPZ9sqe5hw9CaidXB9XeQ3fdpRaUQ3MKz6mUhB1ookazlIs0FhplFxWp4xesv2"
+@st.cache_resource
+def throttle():
+    return Lock(), deque()
+
+
+def allow_attempt():
+    lock, attempts = throttle()
+    with lock:
+        now = monotonic()
+        while attempts and now - attempts[0] >= 60:
+            attempts.popleft()
+        if len(attempts) >= 12:
+            return False
+        attempts.append(now)
+        return True
+
+
+def configured_password():
+    password = environ.get("SURVEY_DEMO_PASSWORD")
+    if not password:
+        try:
+            password = st.secrets.get("SURVEY_DEMO_PASSWORD")
+        except FileNotFoundError:
+            return None
+    return password if isinstance(password, str) and len(password) >= 6 else None
+
+
+def verify_password(expected):
+    candidate = st.session_state.pop("survey_password_input", "")
+    st.session_state.pop("survey_until", None)
+    if not allow_attempt():
+        st.session_state["survey_error"] = "시도가 많습니다. 잠시 후 다시 시도해 주세요."
+        return
+    if compare_digest(sha256(candidate.encode()).digest(), sha256(expected.encode()).digest()):
+        st.session_state["survey_until"] = monotonic() + 7200
+        st.session_state.pop("survey_error", None)
+    else:
+        st.session_state["survey_error"] = "비밀번호가 맞지 않습니다."
+
+
+def main():
+    st.set_page_config(page_title="연도변조사 가상 데모", layout="wide")
+    st.title("연도변조사 가상 데모")
+    password = configured_password()
+    if not password:
+        st.info("비밀번호 설정 후 데모를 사용할 수 있습니다.")
+        st.stop()
+    if monotonic() >= st.session_state.get("survey_until", 0):
+        with st.form("survey_access"):
+            st.text_input("비밀번호", type="password", key="survey_password_input")
+            st.form_submit_button("데모 열기", on_click=verify_password, args=(password,))
+        if st.session_state.get("survey_error"):
+            st.error(st.session_state["survey_error"])
+        st.stop()
+
+    st.caption("가상 중심선과 가상 건물로 시연합니다. 실제 공구 자료와 실시간 API 조회는 포함하지 않습니다.")
+    try:
+        html = Path(__file__).with_name("demo.html").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        st.error("데모 화면 파일을 읽을 수 없습니다.")
+        st.stop()
+    # Hide actions that depend on the original local server.
+    css = "<style>#gims-water-form, details:has(#hub-key-form) {display:none!important}</style>"
+    st.iframe(html.replace("</head>", css + "</head>", 1), height=1200, alt="연도변조사 가상 데모")
+
+
+if __name__ == "__main__":
+    main()
