@@ -1060,7 +1060,6 @@ const interpolationLimits={maxOffset:250,maxGap:500};
 const camera = { heading: -Math.PI/9, tilt: Math.PI/5 };
 let projectMap = null;
 let projectMaps = [], groundwaterStations = [];
-let projectMapsRequest;
 let selectedCadCrs = '';
 const confirmedBuildings = [];
 const footprintStoreKey='goyang-2-building-details-v1';
@@ -1166,25 +1165,71 @@ function overlaps([l,b,r,t],[left,bottom,right,top]) {
   return l<=right && r>=left && b<=top && t>=bottom;
 }
 
-async function loadProjectMaps(file,input) {
-  if (location.protocol!=='http:') return;
+const mapInput=$('local-map'), mapNotice=$('local-map-status');
+let mapVersion=0;
+async function mapCache(action,value) {
+  const db=await new Promise((resolve,reject)=>{
+    const req=indexedDB.open('survey-seereal-v1',1);
+    req.onupgradeneeded=()=>req.result.createObjectStore('maps');
+    req.onerror=()=>reject(req.error);
+    req.onsuccess=()=>resolve(req.result);
+  });
   try {
-    projectMapsRequest ??= Promise.resolve({ok:false}).then(async response=>{
-      if (!response.ok) throw Error('현황도를 불러오지 못했습니다.');
-      const map=await response.json();
-      return map;
+    return await new Promise((resolve,reject)=>{
+      const tx=db.transaction('maps',action==='get'?'readonly':'readwrite');
+      const store=tx.objectStore('maps');
+      const request=action==='put'?store.put(value,'current'):store[action]('current');
+      tx.oncomplete=()=>resolve(request.result);
+      tx.onabort=()=>reject(tx.error);
     });
-    const map=await projectMapsRequest;
-    if (input.files[0]!==file || sample) return;
-    projectMaps=[map,...(map.additionalMaps ?? [])];
-    groundwaterStations=map.groundwaterStations ?? [];
-    nationalWaterArchive=map.nationalWaterArchive ?? {};
-    applyCadAlignment();
-  } catch (error) {
-    projectMapsRequest=undefined;
-    if (input.files[0]===file) status(error.message,true);
+  } finally { db.close(); }
+}
+function showLocalMap(){
+  if (!projectMaps.length) {
+    mapNotice.textContent='survey-map.json 또는 project-map.json을 선택하세요. 지도는 이 브라우저에 저장됩니다.';
+    return;
+  }
+  const total=projectMaps.reduce((n,m)=>n+m.seereal.features.length,0);
+  const summary='지도 '+total.toLocaleString('ko-KR')+'동 · '+(projectMaps[0].seereal.asOf || '기준일 미상');
+  mapNotice.textContent=summary+' · '+(sample||!centerline.length?'중심선 레이어를 선택하세요.':projectMap?'연결 완료':'좌표계·단위와 지도 범위를 확인하세요.');
+}
+async function loadLocalMap(file){
+  const version=++mapVersion;
+  try {
+    if(!file) file=await mapCache('get');
+    if(version!==mapVersion||!file) return;
+    mapNotice.textContent='주변 지도 읽는 중…';
+    if(file.size>100*1024*1024) throw Error('100 MB 이하 파일을 선택하세요.');
+    const root=JSON.parse(await file.text());
+    if(version!==mapVersion) return;
+    const maps=root.maps??[root,...(root.additionalMaps??[])];
+    if(!Array.isArray(maps)||!maps.length) throw Error();
+    for(const map of maps){
+      if(map.extent?.length!==4||!map.extent.every(Number.isFinite)||!readBuildings(map.seereal).length) throw Error();
+    }
+    projectMaps=maps;
+    if(!sample&&centerline.length) applyCadAlignment();
+    showLocalMap();
+    if(mapInput.files[0]===file){
+      try{await mapCache('put',file);}
+      catch{mapNotice.textContent+=' · 저장 불가, 이번 화면에서만 사용';}
+    }
+  }catch{
+    if(version===mapVersion) mapNotice.textContent='지도 연결 실패 · survey-map.json을 다시 선택하세요.';
   }
 }
+mapInput.onchange=()=>{if(mapInput.files[0]) void loadLocalMap(mapInput.files[0]);};
+$('forget-map').onclick=async()=>{
+  ++mapVersion;
+  mapInput.value='';
+  projectMaps=[];
+  setProjectMap(null);
+  if(!sample) applyCadAlignment();
+  showLocalMap();
+  try{await mapCache('delete');}catch{mapNotice.textContent='브라우저 저장소 삭제 여부를 확인하세요.';}
+};
+showLocalMap();
+void loadLocalMap();
 
 const greeneryStyle={
   park:{fill:'#b1dba6',edge:'#6e9b65'},
@@ -2151,6 +2196,7 @@ function applyCadAlignment() {
   }
   if (matches.length>1) $('map-status').textContent = '겹치는 현황도 또는 좌표계가 여러 개입니다. 도면 좌표계를 확인하세요.';
   setProjectMap(alignment ? match : null);
+  showLocalMap();
   updateSiteLink();
   readAnalysisFiles();
 }
@@ -2167,6 +2213,7 @@ function loadSample() {
   paths = demoPaths;
   buildings = readBuildings({type:'FeatureCollection',features:demoBuildings});
   sample = true; cadText = '';
+  showLocalMap();
   $('cad').value = '';
   $('unit').value = '1';
   selected = null;
@@ -2270,6 +2317,7 @@ if (canConvertDwg) {
       cadText = contents;
       updateSiteLink();
       status(`불러옴 · ${file.name}`);
+      showLocalMap();
       readAnalysisFiles();
       fit();
     } catch (error) {
@@ -2454,6 +2502,10 @@ new ResizeObserver(() => draw()).observe(canvas);
       <label for="centerline">중심선 레이어</label>
       <select id="centerline" aria-describedby="layer-hint" disabled><option value="">DWG 또는 DXF를 먼저 불러오세요</option></select>
       <p id="layer-hint" class="hint">선택하면 해당 CAD 레이어만 표시합니다.</p>
+      <label for="local-map">주변 지도 · 건물, 도로, 녹지</label>
+      <input type="file" id="local-map" accept=".json" aria-describedby="local-map-status">
+      <p class="hint" id="local-map-status" role="status"></p>
+      <button type="button" id="forget-map">저장한 지도 지우기</button>
       <details class="alignment" id="alignment-panel">
         <summary>지도 좌표 정합</summary>
         <label for="cad-crs">도면 좌표계</label>
