@@ -2,6 +2,9 @@
 import json
 import math
 import re
+import socket
+import ssl
+from http.client import RemoteDisconnected
 from urllib.error import HTTPError, URLError
 from time import monotonic
 from urllib.parse import urlencode
@@ -90,7 +93,20 @@ def request_features(box, key, domain, timeout, kind="building"):
     except (TimeoutError, URLError, OSError) as error:
         if isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError):
             raise RuntimeError("브이월드 서버 응답 시간이 초과되었습니다. 잠시 뒤 다시 시도하세요.") from None
-        raise RuntimeError("Streamlit 서버에서 브이월드에 접속하지 못했습니다. 인증키 오류로 확인된 것은 아닙니다.") from None
+        reason = getattr(error, "reason", error)
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            message = "Streamlit에서 브이월드의 HTTPS 인증서를 검증하지 못했습니다. 키 오류가 아닙니다."
+        elif isinstance(reason, ssl.SSLError):
+            message = "Streamlit과 브이월드 간 HTTPS 연결을 시작하지 못했습니다."
+        elif isinstance(reason, socket.gaierror):
+            message = "Streamlit에서 브이월드 주소를 찾지 못했습니다(DNS). 키 오류가 아닙니다."
+        elif isinstance(reason, (ConnectionResetError, RemoteDisconnected)):
+            message = "브이월드 연결이 응답 없이 끊어졌습니다. 키를 확인하지 못했습니다."
+        elif isinstance(reason, ConnectionRefusedError):
+            message = "브이월드 서버에 네트워크 연결이 거부되었습니다. 키 검사 전 단계입니다."
+        else:
+            message = "Streamlit 서버에서 브이월드에 접속하지 못했습니다. 인증키 오류로 확인된 것은 아닙니다."
+        raise RuntimeError(message) from None
     return parse_features(raw,status)
 
 def normalize_geometry(geom):
