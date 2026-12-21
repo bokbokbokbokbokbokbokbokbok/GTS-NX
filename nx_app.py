@@ -106,35 +106,89 @@ def survey_hub_key():
             pass
     return key.strip() if isinstance(key,str) and key.strip() else None
 
+def survey_spatial_config():
+    def setting(name):
+        value=environ.get(name)
+        if not value:
+            try:
+                value=st.secrets.get(name)
+            except FileNotFoundError:
+                pass
+        return value.strip() if isinstance(value,str) and value.strip() else None
+    domain=st.session_state.get("survey_spatial_domain") or setting("SPATIAL_API_DOMAIN") or "gts-nx-egpcczduxskal8k73xctb7.streamlit.app"
+    return st.session_state.get("survey_spatial_key") or setting("SPATIAL_API_KEY"),domain
+
+def set_spatial_key():
+    key=(st.session_state.pop("survey_spatial_input","") or "").strip()
+    if not 12<=len(key)<=160 or not all(c.isascii() and (c.isalnum() or c in "_-") for c in key):
+        st.session_state["survey_spatial_error"]="공식 공간정보 API 키를 확인하세요."
+        return
+    domain=(st.session_state.get("survey_spatial_domain_input") or "").strip()
+    if len(domain)>180 or any(c.isspace() or c in "<>&?@" for c in domain):
+        st.session_state["survey_spatial_error"]="발급할 때 등록한 서비스 도메인을 확인하세요."
+        return
+    from official_spatial import fetch_layer
+    try:
+        fetch_layer([126.975,37.560,126.977,37.562],key,domain or survey_spatial_config()[1])
+    except (ValueError,RuntimeError) as exc:
+        st.session_state["survey_spatial_error"]=str(exc)
+        return
+    st.session_state["survey_spatial_key"]=key
+    st.session_state["survey_spatial_domain"]=domain or survey_spatial_config()[1]
+    st.session_state.pop("survey_spatial_error",None)
+
+def spatial_settings():
+    key,domain=survey_spatial_config()
+    if key:
+        st.caption("공식 공간정보 연결됨 · 도면 중심선 기준으로 지도 자동 조회")
+        return
+    with st.expander("공식 공간정보 API 연결"):
+        st.caption("공공데이터포털에 등록된 국토교통부 공간정보의 제공 서버는 브이월드입니다. 건축HUB 키와 다릅니다.")
+        st.markdown("[공식 공간정보 키 신청](https://www.vworld.kr/v4po_apiappl_s001.do) · [데이터 출처](https://www.data.go.kr/data/15123970/openapi.do)")
+        with st.form("survey_spatial_cfg",clear_on_submit=True):
+            st.text_input("공식 공간정보 일반 인증키",type="password",key="survey_spatial_input",max_chars=160)
+            st.text_input("등록 서비스 도메인", value=domain,key="survey_spatial_domain_input",max_chars=180)
+            st.form_submit_button("공식 공간정보 연결", on_click=set_spatial_key)
+        if st.session_state.get("survey_spatial_error"): st.warning(st.session_state["survey_spatial_error"])
+
 @st.cache_resource
 def live_survey_component():
     return st.components.v2.component(
-        "survey_seereal_hub_v2", html='<div class="survey-live-host"></div>',
+        "survey_official_layers_v3", html='<div class="survey-live-host"></div>',
         js=Path(__file__).with_name("survey_hub_bridge.mjs").read_text(encoding="utf-8"),
     )
 
 def render_live_survey(html):
     from building_hub_live import fetch_batch
     key = survey_hub_key()
+    map_key, domain = survey_spatial_config()
     component = live_survey_component()
     result = component(
-        key="survey_live_view", data=dict(html=html,version=sha256(html.encode()).hexdigest(),enabled=bool(key),reply=st.session_state.get("survey_live_reply")),
+        key="survey_live_view", data=dict(html=html,version=sha256(html.encode()).hexdigest(),enabled=bool(key),mapEnabled=bool(map_key),reply=st.session_state.get("survey_live_reply")),
         on_query_change=lambda: None)
     msg = result.get("query")
-    if not key or not isinstance(msg, dict):
+    if not isinstance(msg, dict):
+        return
+    kind=msg.get("kind")
+    if kind not in ("map","hub") or (kind=="map" and not map_key) or (kind=="hub" and not key):
         return
     rid = msg.get("id")
     if not isinstance(rid,str) or not 1 <= len(rid) <= 80 or not all(c.isascii() and (c.isalnum() or c in "-_") for c in rid):
         return
     if (st.session_state.get("survey_live_reply") or {}).get("id") == rid:
         return
-    reply = dict(type="survey-live-reply",id=rid)
+    reply = dict(type="survey-map-reply" if kind=="map" else "survey-live-reply",id=rid)
     now = monotonic()
+    throttle_key="survey_next_"+kind
     try:
-        if now < st.session_state.get("survey_live_next",0):
+        if now < st.session_state.get(throttle_key,0):
             raise ValueError("연속 조회 요청입니다. 잠시 뒤 다시 조회하세요.")
-        st.session_state["survey_live_next"]=now+0.6
-        reply["parcels"]=fetch_batch(msg.get("pnus"),key)
+        st.session_state[throttle_key]=now+(0.8 if kind=="map" else 0.6)
+        if kind=="map":
+            from official_spatial import fetch_map
+            reply["layers"]=fetch_map(msg.get("box"),map_key,domain)
+        else:
+            reply["parcels"]=fetch_batch(msg.get("pnus"),key)
     except (RuntimeError, ValueError) as exc:
         reply["error"]=str(exc)
     st.session_state["survey_live_reply"]=reply
@@ -155,7 +209,7 @@ def main():
             st.error(st.session_state["survey_error"])
         st.stop()
 
-    st.caption("LH 씨:리얼의 저장 지도(건물·도로·녹지)와 국토교통부 건축HUB 표제부를 사용합니다. 도면과 지도 파일은 브라우저에서 처리합니다.")
+    st.caption("국토교통부 공식 공간정보의 건물·계획도로·계획 공원/녹지와 건축HUB 표제부를 사용합니다. 씨:리얼은 확인용 링크입니다. DWG 파일은 브라우저 밖으로 보내지 않습니다.")
     try:
         html = Path(__file__).with_name("demo.html").read_text(encoding="utf-8")
     except (OSError, UnicodeError):
@@ -168,6 +222,7 @@ def main():
     st.markdown("DWG 변환: [MLightCAD LibreDWG-Web](https://github.com/mlightcad/libredwg-web) (GPL-3.0)")
     hook = Path(__file__).with_name("survey_hub_hook.js").read_text(encoding="utf-8")
     base = Path(__file__).parent
+    hook += "\n" + (base / "survey_spatial_hook.js").read_text(encoding="utf-8")
     hook += "\n" + (base / "survey_workbook.js").read_text(encoding="utf-8")
     vendor = (base / "survey_fflate.js").read_text(encoding="utf-8")
     css += "<script>" + vendor + "</script>"
@@ -205,6 +260,10 @@ def main():
         st.success("건축HUB 표제부 API 인증 확인 완료")
     else:
         st.caption("건축HUB 키 설정됨 · 대장 조회 시 접속을 확인합니다.")
+    html=html.replace("void loadLocalMap();","",1)
+    html=html.replace("씨:리얼 건물 도형 미연결","공식 건물 도형 미연결").replace("씨:리얼 또는 건축HUB에서 제공되는 공식 건물 도형이 연결되면","국토교통부 공식 건물 도형을 조회하면")
+    spatial_settings()
+    st.caption("공간정보 출처: 국토교통부 · 공공데이터포털 15123970, 15057108, 15057482. 계획시설 도형은 준공 현황과 다를 수 있습니다.")
     render_live_survey(html.replace("</head>", css + "</head>", 1))
 
 
