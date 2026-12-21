@@ -109,7 +109,7 @@ def survey_hub_key():
 @st.cache_resource
 def live_survey_component():
     return st.components.v2.component(
-        "survey_live_map", html='<div class="survey-live-host"></div>',
+        "survey_seereal_hub_v2", html='<div class="survey-live-host"></div>',
         js=Path(__file__).with_name("survey_hub_bridge.mjs").read_text(encoding="utf-8"),
     )
 
