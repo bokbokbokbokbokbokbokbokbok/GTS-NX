@@ -167,6 +167,10 @@ def main():
     st.caption("DWG는 브라우저에서 변환합니다. 외부참조나 블록 안의 중심선은 미리보기에 표시되지 않을 수 있습니다.")
     st.markdown("DWG 변환: [MLightCAD LibreDWG-Web](https://github.com/mlightcad/libredwg-web) (GPL-3.0)")
     hook = Path(__file__).with_name("survey_hub_hook.js").read_text(encoding="utf-8")
+    base = Path(__file__).parent
+    hook += "\n" + (base / "survey_workbook.js").read_text(encoding="utf-8")
+    vendor = (base / "survey_fflate.js").read_text(encoding="utf-8")
+    css += "<script>" + vendor + "</script>"
     marker = "new ResizeObserver(() => draw()).observe(canvas);"
     if html.count(marker) != 1:
         st.error("시연 화면 버전을 확인하세요.")
