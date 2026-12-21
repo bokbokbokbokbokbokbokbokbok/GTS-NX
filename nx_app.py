@@ -96,6 +96,53 @@ def add_browser_dwg(html):
     return html.replace(marker, DWG_BROWSER, 1)
 
 
+
+def survey_gis_config():
+    def setting(name):
+        value = environ.get(name)
+        if not value:
+            try:
+                value = st.secrets.get(name)
+            except FileNotFoundError:
+                pass
+        return value.strip() if isinstance(value, str) and value.strip() else None
+    return setting("VWORLD_API_KEY") or setting("BUILDING_GIS_SERVICE_KEY"), setting("BUILDING_GIS_DOMAIN")
+
+@st.cache_resource
+def live_survey_component():
+    return st.components.v2.component(
+        "survey_live_map", html='<div class="survey-live-host"></div>',
+        js=Path(__file__).with_name("survey_live_bridge.mjs").read_text(encoding="utf-8"),
+    )
+
+def render_live_survey(html):
+    from live_buildings import fetch_buildings
+    key, domain = survey_gis_config()
+    component = live_survey_component()
+    result = component(
+        key="survey_live_view", data=dict(html=html,enabled=bool(key),reply=st.session_state.get("survey_live_reply")),
+        on_query_change=lambda: None)
+    msg = result.get("query")
+    if not key or not isinstance(msg, dict):
+        return
+    rid = msg.get("id")
+    if not isinstance(rid,str) or not 1 <= len(rid) <= 80 or not all(c.isascii() and (c.isalnum() or c in "-_") for c in rid):
+        return
+    if (st.session_state.get("survey_live_reply") or {}).get("id") == rid:
+        return
+    reply = dict(type="survey-live-reply",id=rid)
+    now = monotonic()
+    try:
+        if now < st.session_state.get("survey_live_next",0):
+            raise ValueError("연속 조회 요청입니다. 잠시 뒤 다시 조회하세요.")
+        st.session_state["survey_live_next"]=now+3
+        reply["collection"]=fetch_buildings(msg.get("box"),key,domain)
+    except (RuntimeError, ValueError) as exc:
+        reply["error"]=str(exc)
+    st.session_state["survey_live_reply"]=reply
+    st.rerun()
+
+
 def main():
     st.set_page_config(page_title="연도변조사 가상 데모", layout="wide")
     st.title("연도변조사 가상 데모")
@@ -111,7 +158,7 @@ def main():
             st.error(st.session_state["survey_error"])
         st.stop()
 
-    st.caption("가상 중심선과 가상 건물로 시연합니다. 실제 공구 자료와 실시간 API 조회는 포함하지 않습니다.")
+    st.caption("가상 샘플 또는 브이월드 건물통합 조회를 시연합니다. CAD 파일은 브라우저에서 처리하고, 서버에는 조회 범위만 전달합니다.")
     try:
         html = Path(__file__).with_name("demo.html").read_text(encoding="utf-8")
     except (OSError, UnicodeError):
@@ -122,7 +169,18 @@ def main():
     html = add_browser_dwg(html)
     st.caption("DWG는 브라우저에서 변환합니다. 외부참조나 블록 안의 중심선은 미리보기에 표시되지 않을 수 있습니다.")
     st.markdown("DWG 변환: [MLightCAD LibreDWG-Web](https://github.com/mlightcad/libredwg-web) (GPL-3.0)")
-    st.iframe(html.replace("</head>", css + "</head>", 1), height=1200, alt="연도변조사 가상 데모")
+    hook = Path(__file__).with_name("survey_live_hook.js").read_text(encoding="utf-8")
+    marker = "new ResizeObserver(() => draw()).observe(canvas);"
+    if html.count(marker) != 1:
+        st.error("시연 화면 버전을 확인하세요.")
+        st.stop()
+    html = html.replace(marker, marker + "\n" + hook, 1)
+    html = html.replace("씨:리얼 건물 외곽과 CAD 중심선을 같은 좌표계로 겹쳤습니다.", "건물 외곽과 CAD 중심선을 같은 좌표계로 겹쳤습니다.")
+    if not survey_gis_config()[0]:
+        st.info("브이월드 키를 설정하기 전에는 가상 샘플 또는 파일 지도만 사용할 수 있습니다.")
+        st.iframe(html.replace("</head>", css + "</head>", 1), height=1200, alt="연도변조사 지도")
+    else:
+        render_live_survey(html.replace("</head>", css + "</head>", 1))
 
 
 if __name__ == "__main__":
