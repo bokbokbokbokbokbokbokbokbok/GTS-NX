@@ -118,7 +118,7 @@ def render_live_survey(html):
     key = survey_hub_key()
     component = live_survey_component()
     result = component(
-        key="survey_live_view", data=dict(html=html,enabled=bool(key),reply=st.session_state.get("survey_live_reply")),
+        key="survey_live_view", data=dict(html=html,version=sha256(html.encode()).hexdigest(),enabled=bool(key),reply=st.session_state.get("survey_live_reply")),
         on_query_change=lambda: None)
     msg = result.get("query")
     if not key or not isinstance(msg, dict):
@@ -181,13 +181,30 @@ def main():
         def set_session_hub_key():
             candidate=(st.session_state.pop("survey_hub_input","") or "").strip()
             if 12 <= len(candidate) <= 512 and not any(c.isspace() for c in candidate):
-                st.session_state["survey_hub_session_key"]=candidate
+                from building_hub_live import fetch_batch
+                demo_pnu="1168010300100120000"
+                checked=fetch_batch([demo_pnu],candidate)
+                if "records" in checked.get(demo_pnu,{}):
+                    st.session_state["survey_hub_session_key"]=candidate
+                    st.session_state.pop("survey_hub_key_error",None)
+                    st.session_state["survey_hub_key_verified"]=True
+                else:
+                    st.session_state["survey_hub_key_error"]="공공데이터포털 표제부 API가 키를 승인하지 않았거나 응답하지 않았습니다. 일반 인증키와 활용 승인 상태를 확인하세요."
+            else:
+                st.session_state["survey_hub_key_error"]="공공데이터포털 일반 인증키(Decoding)를 입력하세요."
         with st.expander("건축HUB 인증키 설정"):
             st.caption("공공데이터포털 일반 인증키(Decoding)는 이 세션의 서버 메모리에만 둡니다. 비밀번호나 GitHub에는 저장하지 않습니다.")
             with st.form("survey_hub_cfg", clear_on_submit=True):
                 st.text_input("공공데이터포털 일반 인증키(Decoding)",type="password",max_chars=512,key="survey_hub_input")
                 st.form_submit_button("건축HUB 연결",on_click=set_session_hub_key)
-        st.info("지도와 가상 샘플은 볼 수 있습니다. 실제 대장 동기화는 건축HUB 키 연결 후 사용할 수 있습니다.")
+        if st.session_state.get("survey_hub_key_error"):
+            st.warning(st.session_state["survey_hub_key_error"])
+        else:
+            st.info("건축HUB 키를 연결하면 실제 대장을 조회할 수 있습니다.")
+    elif st.session_state.get("survey_hub_key_verified"):
+        st.success("건축HUB 표제부 API 인증 확인 완료")
+    else:
+        st.caption("건축HUB 키 설정됨 · 대장 조회 시 접속을 확인합니다.")
     render_live_survey(html.replace("</head>", css + "</head>", 1))
 
 

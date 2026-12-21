@@ -5,11 +5,42 @@
   const byId=()=>projectMap?.buildings??[];
   const valid=/^[0-9]{10}[12][0-9]{8}$/;
   button.textContent='조사 범위 전체 건축HUB 동기화';
-  const guidance=document.createElement('p');
-  guidance.className='hint'; guidance.setAttribute('role','status');
-  guidance.textContent='LH 씨:리얼 지도 자료를 도면과 겹칩니다. 지도에 없는 구간은 해당 구간의 자료가 필요합니다.';
-  $('local-map').before(guidance);
 
+  const mapInput=$('local-map'), mapLabel=document.querySelector('label[for="local-map"]');
+  const mapSetup=document.createElement('details');
+  mapSetup.className='map-connection'; mapSetup.id='seereal-map-management';
+  const mapSummary=document.createElement('summary');
+  mapSummary.textContent='씨:리얼 지도 설정';
+  const mapSetupBody=document.createElement('div');
+  mapSetupBody.style.cssText='max-width:460px;margin-top:8px';
+  mapSetup.append(mapSummary,mapSetupBody);
+  $('map-connection').after(mapSetup);
+  mapInput.setAttribute('aria-label','씨:리얼 지도 파일');
+  mapLabel?.remove();
+  mapSetupBody.append(mapInput,$('local-map-status'),$('forget-map'));
+  const guidance=document.createElement('p');
+  guidance.className='hint';
+  guidance.textContent='씨:리얼 지도 파일은 서버에 올리지 않고 이 브라우저에 한 번만 연결합니다.';
+  mapSetupBody.prepend(guidance);
+  const stateHint=document.createElement('p');
+  stateHint.className='map-connection';
+  stateHint.setAttribute('role','status');
+  mapSetup.after(stateHint);
+  function updateHubReadiness(){
+    if(sample){stateHint.textContent='';return;}
+    if(!projectMap?.map?.seereal){
+      stateHint.textContent=projectMaps.length
+        ? '씨:리얼 지도는 읽었지만 현재 도면과 겹치지 않습니다. 도면 좌표계·단위 또는 지도 범위를 확인하세요.'
+        : '현재 도면에 겹칠 씨:리얼 지도가 연결되지 않았습니다. 건축HUB는 지도 대신 건물 외곽을 제공하지 않습니다.';
+    }else if(!connected){
+      stateHint.textContent='씨:리얼 지도 연결 완료 · 건축HUB 대장 조회는 상단 인증키 연결 후 사용할 수 있습니다.';
+    }else{
+      stateHint.textContent='씨:리얼 지도 연결 완료 · 조사 결과 아래에서 반경 전체의 건축HUB 대장을 조회할 수 있습니다.';
+    }
+  }
+  const oldRefresh=refresh;
+  refresh=function(){const out=oldRefresh();updateHubReadiness();return out;};
+  updateHubReadiness();
   function nextBatch(){
     if(!job)return;
     if(sample||job.map!==projectMap||job.radius!==radius||job.line!==centerline){
@@ -50,7 +81,7 @@
   window.addEventListener('message',({source,origin,data})=>{
     if(source!==window.parent||origin!==sourceOrigin)return;
     if(data?.type==='survey-live-config'){
-      connected=Boolean(data.enabled);
+      connected=Boolean(data.enabled); updateHubReadiness();
       if(!connected&&!job) status.textContent='건축HUB 대장 조회: 서버 인증키 미설정';
       return;
     }
@@ -71,6 +102,10 @@
         if(safe.floors!=null)b.info.floorSource='국토교통부 건축HUB 표제부';
         job.applied++;
       });
+    }
+    if(job.position===0 && !job.applied && job.failed>0 && pending.group.every(pnu=>data.parcels?.[pnu]?.error)){
+      status.textContent='건축HUB 응답 실패 · 일반 인증키와 활용 승인 상태를 확인한 뒤 다시 조회하세요.';
+      job=null;pending=null;button.disabled=false;return;
     }
     job.position+=pending.group.length;
     pending=null;refresh();

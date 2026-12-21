@@ -6,8 +6,12 @@ export default function({parentElement, data, setTriggerValue}) {
     frame.title='연도변조사 지도';
     frame.style.cssText='width:100%;height:1200px;border:0;display:block';
     frame.sandbox='allow-scripts allow-same-origin allow-downloads allow-popups';
+    frame.dataset.version=data.version;
     frame.srcdoc=data.html;
     host.appendChild(frame);
+  } else if (frame.dataset.version!==data.version) {
+    frame.dataset.version=data.version;
+    frame.srcdoc=data.html;
   }
   const origin=window.location.origin;
   const deliver=(response)=>frame.contentWindow?.postMessage(response,origin);
