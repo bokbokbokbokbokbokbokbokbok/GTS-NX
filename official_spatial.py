@@ -1,6 +1,8 @@
 """Server-side, bounded VWorld WFS building lookup. Never log keys or URLs."""
 import json
 import math
+import re
+from urllib.error import HTTPError, URLError
 from time import monotonic
 from urllib.parse import urlencode
 from urllib.request import Request, build_opener, HTTPRedirectHandler
@@ -21,6 +23,46 @@ def validate_box(box):
         raise ValueError("국내 좌표계와 조회 범위를 확인하세요. 넓은 구간은 나눠서 조회하세요.")
     return tuple(box)
 
+_REASONS = {
+    "INVALID_KEY": "브이월드에서 이 키를 등록되지 않은 인증키로 응답했습니다. 인증키 관리에서 상태·만료일과 복사한 키를 확인하세요.",
+    "UNREGISTERED_KEY": "브이월드에서 이 키를 등록되지 않은 인증키로 응답했습니다. 인증키 관리에서 상태·만료일과 복사한 키를 확인하세요.",
+    "EXPIRED_KEY": "브이월드 인증키가 만료되었습니다. 인증키 관리에서 유효기간을 확인하세요.",
+    "INVALID_DOMAIN": "브이월드가 서비스 도메인을 거절했습니다. 인증키 관리에 등록된 도메인과 앱 입력값을 비교하세요.",
+    "UNREGISTERED_DOMAIN": "브이월드가 서비스 도메인을 거절했습니다. 인증키 관리에 등록된 도메인과 앱 입력값을 비교하세요.",
+    "ACCESS_DENIED": "브이월드가 이 API에 대한 접근을 거절했습니다. 인증키의 사용 권한을 확인하세요.",
+    "LIMIT_EXCEEDED": "브이월드 호출 한도를 초과했습니다. 잠시 후 다시 시도하세요.",
+    "INVALID_PARAMETER": "브이월드가 앱의 조회 형식을 거절했습니다. 인증키를 다시 발급받기 전에 앱의 요청 형식을 확인해야 합니다.",
+    "NOT_FOUND": "브이월드에 요청한 데이터가 없거나 조회 경로를 확인해야 합니다.",
+}
+
+def parse_features(raw, status=200):
+    if len(raw) > 12_000_000:
+        raise RuntimeError("브이월드 응답이 너무 큽니다. 조사 범위를 줄여주세요.")
+    code = None
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeError):
+        data = None
+        # Legacy WFS sends OGC XML errors even when GeoJSON was requested.
+        match = re.search(rb"""<(?:[A-Za-z_][\w.-]*:)?(?:ServiceException|Exception)\b[^<>]{0,500}\s(?:code|exceptionCode)\s*=\s*["']([A-Za-z_]{1,60})["']""", raw[:4096])
+        if match:
+            code = match[1].decode("ascii").upper()
+    if isinstance(data, dict):
+        if 200 <= status < 300 and isinstance(data.get("features"), list):
+            return data["features"]
+        response = data.get("response", data)
+        if isinstance(response, dict) and isinstance(response.get("error"), dict):
+            code = response["error"].get("code")
+    if isinstance(code, str) and code in _REASONS:
+        raise RuntimeError(_REASONS[code])
+    if status in (401, 403):
+        raise RuntimeError(f"브이월드가 요청을 거절했습니다 (HTTP {status}). 키 상태와 등록된 도메인을 확인하세요.")
+    if status == 429 or status >= 500:
+        raise RuntimeError(f"브이월드 서버가 일시적으로 응답하지 않습니다 (HTTP {status}).")
+    if status != 200:
+        raise RuntimeError(f"브이월드에서 예상과 다른 HTTP 응답을 받았습니다 ({status}).")
+    raise RuntimeError("브이월드가 지도 데이터 대신 다른 응답을 보냈습니다. 이 메시지만으로는 키 오류인지 알 수 없습니다.")
+
 def request_features(box, key, domain, timeout, kind="building"):
     w, s, e, n = box
     params = dict(typename="dt_d010", bbox=f"{s},{w},{n},{e},EPSG:4326",
@@ -32,15 +74,24 @@ def request_features(box, key, domain, timeout, kind="building"):
         params.update(service="WFS",request="GetFeature",version="1.1.0",typename=LAYERS[kind])
     if domain:
         params["domain"] = domain
+    status = 200
     try:
         with build_opener(NoRedirect()).open(Request(endpoint+"?"+urlencode(params),
-             headers={"Accept":"application/json"}), timeout=timeout) as response:
-            data = json.loads(response.read(12_000_001))
-    except Exception:
-        raise RuntimeError("공식 공간정보 서버에 연결하지 못했습니다. 공간정보 키와 등록 도메인을 확인하세요.") from None
-    if not isinstance(data, dict) or not isinstance(data.get("features"), list):
-        raise RuntimeError("공식 공간정보 조회가 거절되었습니다. 공간정보 키와 등록 도메인을 확인하세요.")
-    return data["features"]
+             headers={"Accept":"application/json, application/xml;q=0.5"}), timeout=timeout) as response:
+            status = response.status
+            raw = response.read(12_000_001)
+    except HTTPError as error:
+        status = error.code
+        try:
+            with error:
+                raw = error.read(4096)
+        except (TimeoutError, OSError):
+            raw = b""
+    except (TimeoutError, URLError, OSError) as error:
+        if isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError):
+            raise RuntimeError("브이월드 서버 응답 시간이 초과되었습니다. 잠시 뒤 다시 시도하세요.") from None
+        raise RuntimeError("Streamlit 서버에서 브이월드에 접속하지 못했습니다. 인증키 오류로 확인된 것은 아닙니다.") from None
+    return parse_features(raw,status)
 
 def normalize_geometry(geom):
     if not isinstance(geom, dict) or geom.get("type") not in ("Polygon","MultiPolygon"):
