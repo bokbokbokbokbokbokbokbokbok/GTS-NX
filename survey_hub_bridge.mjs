@@ -18,9 +18,9 @@ export default function({parentElement, data, setTriggerValue}) {
       deliver({type:'survey-live-config',enabled:data.enabled,origin});
       if(data.reply) deliver(data.reply);
     }
-    if(m?.type==='survey-live-request' && data.enabled && Array.isArray(m.box) && m.box.length===4 &&
-        m.box.every(Number.isFinite) && typeof m.id==='string' && /^[\w-]{1,80}$/.test(m.id)) {
-      setTriggerValue('query',{box:m.box,id:m.id});
+    if(m?.type==='survey-live-request' && data.enabled && Array.isArray(m.pnus) && m.pnus.length>=1 && m.pnus.length<=12 &&
+        m.pnus.every(x=>typeof x==='string' && /^[0-9]{19}$/.test(x)) && typeof m.id==='string' && /^[\w-]{1,80}$/.test(m.id)) {
+      setTriggerValue('query',{pnus:m.pnus,id:m.id});
     }
   };
   host.surveyBridgeCleanup?.();

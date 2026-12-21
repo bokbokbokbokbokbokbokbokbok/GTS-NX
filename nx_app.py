@@ -97,27 +97,25 @@ def add_browser_dwg(html):
 
 
 
-def survey_gis_config():
-    def setting(name):
-        value = environ.get(name)
-        if not value:
-            try:
-                value = st.secrets.get(name)
-            except FileNotFoundError:
-                pass
-        return value.strip() if isinstance(value, str) and value.strip() else None
-    return setting("VWORLD_API_KEY") or setting("BUILDING_GIS_SERVICE_KEY"), setting("BUILDING_GIS_DOMAIN")
+def survey_hub_key():
+    key = st.session_state.get("survey_hub_session_key") or environ.get("BUILDING_HUB_SERVICE_KEY")
+    if not key:
+        try:
+            key = st.secrets.get("BUILDING_HUB_SERVICE_KEY")
+        except FileNotFoundError:
+            pass
+    return key.strip() if isinstance(key,str) and key.strip() else None
 
 @st.cache_resource
 def live_survey_component():
     return st.components.v2.component(
         "survey_live_map", html='<div class="survey-live-host"></div>',
-        js=Path(__file__).with_name("survey_live_bridge.mjs").read_text(encoding="utf-8"),
+        js=Path(__file__).with_name("survey_hub_bridge.mjs").read_text(encoding="utf-8"),
     )
 
 def render_live_survey(html):
-    from live_buildings import fetch_buildings
-    key, domain = survey_gis_config()
+    from building_hub_live import fetch_batch
+    key = survey_hub_key()
     component = live_survey_component()
     result = component(
         key="survey_live_view", data=dict(html=html,enabled=bool(key),reply=st.session_state.get("survey_live_reply")),
@@ -135,13 +133,12 @@ def render_live_survey(html):
     try:
         if now < st.session_state.get("survey_live_next",0):
             raise ValueError("연속 조회 요청입니다. 잠시 뒤 다시 조회하세요.")
-        st.session_state["survey_live_next"]=now+3
-        reply["collection"]=fetch_buildings(msg.get("box"),key,domain)
+        st.session_state["survey_live_next"]=now+0.6
+        reply["parcels"]=fetch_batch(msg.get("pnus"),key)
     except (RuntimeError, ValueError) as exc:
         reply["error"]=str(exc)
     st.session_state["survey_live_reply"]=reply
     st.rerun()
-
 
 def main():
     st.set_page_config(page_title="연도변조사 가상 데모", layout="wide")
@@ -158,29 +155,36 @@ def main():
             st.error(st.session_state["survey_error"])
         st.stop()
 
-    st.caption("가상 샘플 또는 브이월드 건물통합 조회를 시연합니다. CAD 파일은 브라우저에서 처리하고, 서버에는 조회 범위만 전달합니다.")
+    st.caption("LH 씨:리얼의 저장 지도(건물·도로·녹지)와 국토교통부 건축HUB 표제부를 사용합니다. 도면과 지도 파일은 브라우저에서 처리합니다.")
     try:
         html = Path(__file__).with_name("demo.html").read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         st.error("데모 화면 파일을 읽을 수 없습니다.")
         st.stop()
     # Hide actions that depend on the original local server.
-    css = "<style>#gims-water-form, details:has(#hub-key-form) {display:none!important}</style>"
+    css = "<style>#gims-water-form, #hub-key-form, #gis-key-form {display:none!important}</style>"
     html = add_browser_dwg(html)
     st.caption("DWG는 브라우저에서 변환합니다. 외부참조나 블록 안의 중심선은 미리보기에 표시되지 않을 수 있습니다.")
     st.markdown("DWG 변환: [MLightCAD LibreDWG-Web](https://github.com/mlightcad/libredwg-web) (GPL-3.0)")
-    hook = Path(__file__).with_name("survey_live_hook.js").read_text(encoding="utf-8")
+    hook = Path(__file__).with_name("survey_hub_hook.js").read_text(encoding="utf-8")
     marker = "new ResizeObserver(() => draw()).observe(canvas);"
     if html.count(marker) != 1:
         st.error("시연 화면 버전을 확인하세요.")
         st.stop()
     html = html.replace(marker, marker + "\n" + hook, 1)
     html = html.replace("씨:리얼 건물 외곽과 CAD 중심선을 같은 좌표계로 겹쳤습니다.", "건물 외곽과 CAD 중심선을 같은 좌표계로 겹쳤습니다.")
-    if not survey_gis_config()[0]:
-        st.info("브이월드 키를 설정하기 전에는 가상 샘플 또는 파일 지도만 사용할 수 있습니다.")
-        st.iframe(html.replace("</head>", css + "</head>", 1), height=1200, alt="연도변조사 지도")
-    else:
-        render_live_survey(html.replace("</head>", css + "</head>", 1))
+    if not survey_hub_key():
+        def set_session_hub_key():
+            candidate=(st.session_state.pop("survey_hub_input","") or "").strip()
+            if 12 <= len(candidate) <= 512 and not any(c.isspace() for c in candidate):
+                st.session_state["survey_hub_session_key"]=candidate
+        with st.expander("건축HUB 인증키 설정"):
+            st.caption("공공데이터포털 일반 인증키(Decoding)는 이 세션의 서버 메모리에만 둡니다. 비밀번호나 GitHub에는 저장하지 않습니다.")
+            with st.form("survey_hub_cfg", clear_on_submit=True):
+                st.text_input("공공데이터포털 일반 인증키(Decoding)",type="password",max_chars=512,key="survey_hub_input")
+                st.form_submit_button("건축HUB 연결",on_click=set_session_hub_key)
+        st.info("지도와 가상 샘플은 볼 수 있습니다. 실제 대장 동기화는 건축HUB 키 연결 후 사용할 수 있습니다.")
+    render_live_survey(html.replace("</head>", css + "</head>", 1))
 
 
 if __name__ == "__main__":
